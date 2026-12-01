@@ -12,7 +12,8 @@ public final class TitlebarHookProbe {
             throw new AssertionError("Incomplete discovery: " + targets.getWarnings());
         var bridge = new HostUiBridge(targets, TitlebarHookProbe.class.getClassLoader(),
             () -> HostAppearanceReader.INSTANCE.read());
-        if (bridge.getCaption() == null) throw new AssertionError("Caption reflection failed");
+        if (bridge.getCaption() == null || bridge.getSidebarSelection() == null || !bridge.getWarnings().isEmpty())
+            throw new AssertionError("UI reflection failed: " + bridge.getWarnings());
         // Exercise the exact resolver used by WorkshopHookRegistrar. No transformations.
         Class<?> resolver = Class.forName("com.xuncorp.voxzen.workshop.hooks.\u052a");
         Object instance = Arrays.stream(resolver.getDeclaredFields())
@@ -24,12 +25,8 @@ public final class TitlebarHookProbe {
             .findFirst().orElseThrow();
         for (var site : List.of(targets.getCaption().getEntry(), targets.getLayer(), targets.getPage(),
                 targets.getSidebar().getEntry(), targets.getSidebar().getStyle())) {
-            var parameters = site == targets.getLayer()
-                ? List.of("androidx.compose.ui.Modifier", "boolean", "kotlin.jvm.functions.Function3")
-                : site == targets.getSidebar().getEntry()
-                    ? site.getTarget().getParameters().subList(0, 1)
-                    : site == targets.getSidebar().getStyle()
-                        ? List.of("androidx.compose.runtime.ProvidedValue", "kotlin.jvm.functions.Function2") : List.of();
+            var signature = site.getTarget().getJvmParameterNames();
+            var parameters = signature.subList(0, signature.size() - (site == targets.getLayer() ? 3 : 2));
             try {
                 if (resolve.invoke(instance, site.getTarget().getClassName(), site.getTarget().getName(),
                         site.getCallerClass(), parameters) == null) throw new AssertionError("Missing hook site");
@@ -37,7 +34,7 @@ public final class TitlebarHookProbe {
                 throw new AssertionError("Host resolver rejected " + site, failure.getCause());
             }
         }
-        System.out.println("PASS SPW " + args[0] + ": fresh discovery, caption before Quick, containing Layer and navigation resolve");
+        System.out.println("PASS SPW " + args[0] + ": fresh discovery, debug caption, containing Layer and navigation resolve");
         System.out.println("PASS navigator/back overlay, three desktop transforms and reactive theme signatures");
         System.out.println("PASS native sidebar route accessor resolves at one lazy-item call site");
         System.out.println("PASS sidebar-only style provider resolves without a default-parameter mask");

@@ -64,16 +64,20 @@ class HostSidebarSelection(control: Method) {
     }
 
     @Composable
-    fun Provider(value: ProvidedValue<Any?>, content: Any) {
-        val original = value.value
+    fun Provider(values: Array<out ProvidedValue<*>>, content: Any) {
+        val styleIndex = values.indexOfFirst { it.compositionLocal === local }
+        val original = values.getOrNull(styleIndex)?.value
         val active = StatsEntryPlacement.showSidebar && StatsHostState.visible && !StatsHostState.closing
-        val matches = value.compositionLocal === local
-        val neutral = remember(original, matches) {
-            if (matches && original != null) unselected(original) else null
+        val neutral = remember(original) { original?.let(::unselected) }
+        val effective = Array(values.size + 1) { index ->
+            when {
+                index == values.size -> LocalUnmaskedSidebarStyle provides original
+                index == styleIndex && active && neutral != null -> local provides neutral
+                else -> values[index]
+            }
         }
-        val effective = if (active && neutral != null) local provides neutral else value
         // Keep one provider/content group for both states so native lists and effects stay mounted.
-        CompositionLocalProvider(effective, LocalUnmaskedSidebarStyle provides original.takeIf { matches }) {
+        CompositionLocalProvider(*effective) {
             invokeContent.invoke(content, currentComposer, 0)
         }
     }

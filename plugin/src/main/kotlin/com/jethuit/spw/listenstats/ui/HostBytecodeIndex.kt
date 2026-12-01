@@ -15,12 +15,16 @@ import java.util.jar.JarFile
 data class HostMethod(val owner: String, val name: String, val descriptor: String) {
     val className: String get() = owner.replace('/', '.')
     val parameters: List<String> get() = Type.getArgumentTypes(descriptor).map { it.className }
+    // Workshop compares parameter names with Class.getName(), which retains array descriptors.
+    val jvmParameterNames: List<String> get() = Type.getArgumentTypes(descriptor).map {
+        if (it.sort == Type.ARRAY) it.descriptor.replace('/', '.') else it.className
+    }
     val returnType: String get() = Type.getReturnType(descriptor).descriptor
 }
 
 data class HostField(val owner: String, val name: String, val descriptor: String)
 data class HostMethodBody(val method: HostMethod, val access: Int,
-    val calls: List<HostMethod>, val fields: List<HostField>) {
+    val calls: List<HostMethod>, val fields: List<HostField>, val composeTrace: String? = null) {
     val isStatic: Boolean get() = access and Opcodes.ACC_STATIC != 0
     val isPublic: Boolean get() = access and Opcodes.ACC_PUBLIC != 0
 }
@@ -77,15 +81,24 @@ class HostBytecodeIndex(val methods: List<HostMethodBody>, val fields: List<Host
                         signature: String?, exceptions: Array<out String>?): MethodVisitor {
                         val calls = mutableListOf<HostMethod>()
                         val reads = mutableListOf<HostField>()
-                        methods += HostMethodBody(HostMethod(owner, name, descriptor), access, calls, reads)
+                        val method = HostMethod(owner, name, descriptor)
                         return object : MethodVisitor(Opcodes.ASM9) {
+                            private var lastConstant: String? = null
+                            private var composeTrace: String? = null
+                            override fun visitLdcInsn(value: Any) { lastConstant = value as? String }
+
                             override fun visitMethodInsn(opcode: Int, owner: String, name: String,
                                 descriptor: String, isInterface: Boolean) {
+                                if (owner == "androidx/compose/runtime/ComposerKt" && name == "traceEventStart")
+                                    composeTrace = lastConstant
                                 calls += HostMethod(owner, name, descriptor)
                             }
                             override fun visitFieldInsn(opcode: Int, owner: String, name: String, descriptor: String) {
                                 if (opcode == Opcodes.GETFIELD || opcode == Opcodes.GETSTATIC)
                                     reads += HostField(owner, name, descriptor)
+                            }
+                            override fun visitEnd() {
+                                methods += HostMethodBody(method, access, calls, reads, composeTrace)
                             }
                         }
                     }

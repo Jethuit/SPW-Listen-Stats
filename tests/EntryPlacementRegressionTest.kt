@@ -47,7 +47,7 @@ private class EntryConfig : ConfigHelper {
     override fun getConfigPath() = Path.of("build/tests/entry-placement/mock-config.json")
 }
 
-private class SidebarStyleCall(value: ProvidedValue<*>, content: Any) : UiHookCall() {
+private class SidebarStyleCall(value: Any, content: Any) : UiHookCall() {
     override val thisObject: Any? = null
     override val arguments: List<Any> = listOf(value, content)
     override fun getArgument(name: String): Any = error("No named arguments needed")
@@ -148,7 +148,8 @@ fun main() = runBlocking {
             AutoCloseable { closed++ }
         }, replaceHook = { owner, name, caller, params, content ->
             check(owner == targets.style.target.className && name == targets.style.target.name)
-            check(caller == targets.style.callerClass && params == targets.style.target.parameters.dropLast(2))
+            val reflectedNames = bridge.method(targets.style.target).parameterTypes.dropLast(2).map { it.name }
+            check(caller == targets.style.callerClass && params == reflectedNames)
             selectionHook = content
             AutoCloseable { closed++ }
         }).use { check(hook != null && selectionHook != null) }
@@ -197,6 +198,8 @@ fun main() = runBlocking {
         val mounts = IntArray(labels.size)
         val unmounts = IntArray(labels.size)
         val listStates = mutableSetOf<Any>()
+        val extraLocal = staticCompositionLocalOf { false }
+        val usesArray = targets.style.target.parameters.first().endsWith("[]")
         lateinit var selectionScene: ImageComposeScene
         StatsEntryPlacement.start({ true }, 10)
         StatsEntryPlacement.installed(true, true)
@@ -207,6 +210,7 @@ fun main() = runBlocking {
                 SaltTheme { MaterialTheme {
                     val provided = local provides style.invoke(null, currentComposer)
                     val content: @Composable () -> Unit = {
+                        if (usesArray) check(extraLocal.current)
                         val listState = remember { Any() }
                         SideEffect { listStates.add(listState) }
                         Column {
@@ -228,7 +232,8 @@ fun main() = runBlocking {
                             }
                         }
                     }
-                    selectionHook!!.Content(SidebarStyleCall(provided, content))
+                    val argument = if (usesArray) arrayOf(extraLocal provides true, provided) else provided
+                    selectionHook!!.Content(SidebarStyleCall(argument, content))
                 } }
             }
         }

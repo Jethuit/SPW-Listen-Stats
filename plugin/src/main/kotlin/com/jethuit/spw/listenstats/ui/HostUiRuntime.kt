@@ -77,8 +77,14 @@ class HostUiBridge(val targets: HostUiTargets, private val loader: ClassLoader,
         HostSidebarSelection(row.first)
     } }
     private val theme = targets.theme?.let { key -> optional("theme") {
-        method(key.configs).also { check(Modifier.isStatic(it.modifiers)) } to
-            method(key.dark).also { check(!Modifier.isStatic(it.modifiers)) }
+        val configs = method(key.configs)
+        val dark = method(key.dark).also { check(!Modifier.isStatic(it.modifiers)) }
+        if (Modifier.isStatic(configs.modifiers)) {
+            { composer: Composer -> dark.invoke(configs.invoke(null, composer)) as Boolean }
+        } else {
+            val instance = configs.declaringClass.getField("INSTANCE").get(null)
+            fun(composer: Composer): Boolean = dark.invoke(configs.invoke(instance, composer, 0)) as Boolean
+        }
     } }
     @Suppress("UNCHECKED_CAST")
     fun local(): CompositionLocal<Any?> = navigatorLocal.get(null) as CompositionLocal<Any?>
@@ -87,9 +93,7 @@ class HostUiBridge(val targets: HostUiTargets, private val loader: ClassLoader,
         val route = currentRoute(navigator)
         return (route != null && dialog.invoke(null, route) == true) || expanded.invoke(player.get(navigator)) == true
     }
-    fun dark(composer: Composer): Boolean? = theme?.let { (configs, dark) ->
-        dark.invoke(configs.invoke(null, composer)) as Boolean
-    }
+    fun dark(composer: Composer): Boolean? = theme?.invoke(composer)
 }
 
 object HostUiRuntime {

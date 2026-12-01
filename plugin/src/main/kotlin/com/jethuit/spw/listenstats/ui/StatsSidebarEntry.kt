@@ -31,11 +31,15 @@ object StatsSidebarEntry {
         val handles = HookHandles()
         try {
         handles += replaceHook(style.target.className, style.target.name, style.callerClass,
-            style.target.parameters.dropLast(2), object : ComposableHook() {
+            style.target.jvmParameterNames.dropLast(2), object : ComposableHook() {
                 @Composable
                 @Suppress("UNCHECKED_CAST")
                 override fun Content(call: UiHookCall) {
-                    selection.Provider(call.arguments[0] as ProvidedValue<Any?>, checkNotNull(call.arguments[1]))
+                    val values = when (val argument = call.arguments[0]) {
+                        is ProvidedValue<*> -> arrayOf(argument)
+                        else -> argument as Array<out ProvidedValue<*>>
+                    }
+                    selection.Provider(values, checkNotNull(call.arguments[1]))
                 }
             })
         handles += addHook(site.target.className, site.target.name, site.callerClass,

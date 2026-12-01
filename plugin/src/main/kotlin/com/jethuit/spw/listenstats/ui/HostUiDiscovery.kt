@@ -124,8 +124,9 @@ object HostUiDiscovery {
         val entry = HostUiSite(accessor.method, caller).also { checkSite(index, it) }
         val provider = unique(index.methods.filter { it.method.owner == routeRow.method.owner }.flatMap { it.calls }
             .filter { it.owner == "androidx/compose/runtime/CompositionLocalKt" && it.name == "CompositionLocalProvider" &&
-                it.parameters == listOf("androidx.compose.runtime.ProvidedValue", "kotlin.jvm.functions.Function2",
-                    "androidx.compose.runtime.Composer", "int") }.distinct(), "sidebar style provider")
+                it.parameters.firstOrNull() in setOf("androidx.compose.runtime.ProvidedValue", "androidx.compose.runtime.ProvidedValue[]") &&
+                it.parameters.drop(1) == listOf("kotlin.jvm.functions.Function2", "androidx.compose.runtime.Composer", "int")
+            }.distinct(), "sidebar style provider")
         val style = HostUiSite(provider, routeRow.method.owner).also { checkSite(index, it) }
         return HostSidebarTargets(entry, unique(routeRow.calls.filter(::row).distinct(),
             "sidebar row control"), getter, style)
@@ -145,14 +146,33 @@ object HostUiDiscovery {
             it.owner != "androidx/compose/runtime/ComposerKt" }
         val position = entries.indexOf(quick)
         check(position > 0) { "Caption predecessor missing" }
-        // Hook the last zero-argument composable before Quick. This is the debug entry
-        // in the inspected hosts, whose release build may deliberately render nothing.
-        val predecessor = entries[position - 1]
-        return HostCaptionTargets(site(index, predecessor).also { check(it.caller == quickSite.caller) }, control)
+        // Debug is called even in release builds. The adjacent Cast call in 1.20 is conditional.
+        val debug = unique(entries.take(position).filter {
+            index.body(it)?.composeTrace?.startsWith("com.xuncorp.voxzen.ui.main.titlebar.DebugCaptionButton (") == true
+        }, "debug caption entry")
+        return HostCaptionTargets(site(index, debug).also { check(it.caller == quickSite.caller) }, control)
     }
 
     private fun theme(index: HostBytecodeIndex, captionOwner: String): HostThemeTargets {
         fun objectType(method: HostMethod) = method.returnType.removePrefix("L").removeSuffix(";")
+        fun readsConfig(body: HostMethodBody) = body.calls.any {
+            it.owner == "androidx/compose/runtime/Composer" && it.name == "consume"
+        }
+        fun readsDark(body: HostMethodBody) = !body.isStatic && body.method.descriptor == "()Z" &&
+            body.fields.any { it.descriptor == "Landroidx/compose/runtime/MutableState;" } &&
+            body.calls.any { it.owner == "java/lang/Boolean" && it.name == "booleanValue" }
+        val captionCalls = index.methods.filter { it.method.owner == captionOwner }.flatMap { it.calls }.distinct()
+        val saltColors = HostMethod("com/moriafly/salt/ui/SaltTheme", "getColors",
+            "(Landroidx/compose/runtime/Composer;I)Lcom/moriafly/salt/ui/SaltColors;")
+        if (saltColors in captionCalls) {
+            val calls = checkNotNull(index.body(saltColors)).calls.distinct()
+            val configs = unique(calls.filter { it.owner == saltColors.owner && it.descriptor ==
+                "(Landroidx/compose/runtime/Composer;I)Lcom/moriafly/salt/ui/SaltConfigs;" &&
+                index.body(it)?.let { body -> !body.isStatic && readsConfig(body) } == true }, "Salt theme config")
+            val dark = unique(calls.filter { it.owner == objectType(configs) &&
+                index.body(it)?.let(::readsDark) == true }, "Salt dark theme")
+            return HostThemeTargets(configs, dark)
+        }
         fun palette(method: HostMethod): Boolean {
             val body = index.body(method) ?: return false
             if (!body.isStatic) return false
@@ -161,18 +181,12 @@ object HostUiDiscovery {
                 b.calls.any { it.owner == "androidx/compose/ui/graphics/Color" && it.descriptor == "()J" } }
             return colors >= 3 && body.calls.filter { it.descriptor == "()L$owner;" }.distinct().size == 2
         }
-        val access = unique(index.methods.filter { it.method.owner == captionOwner }.flatMap { it.calls }.distinct()
-            .filter { it.descriptor.startsWith(CONFIG) && palette(it) }, "caption palette")
+        val access = unique(captionCalls.filter { it.descriptor.startsWith(CONFIG) && palette(it) }, "caption palette")
         val body = index.body(access)!!
         val configs = body.calls.distinct().filter { method -> method.descriptor.startsWith(CONFIG) &&
-            index.body(method)?.let { b -> b.isStatic && b.calls.any {
-                it.owner == "androidx/compose/runtime/Composer" && it.name == "consume"
-            } } == true }
+            index.body(method)?.let { b -> b.isStatic && readsConfig(b) } == true }
         return unique(configs.flatMap { config -> body.calls.distinct().filter { method ->
-            method.owner == objectType(config) && method.descriptor == "()Z" && index.body(method)?.let { b ->
-                !b.isStatic && b.fields.any { it.descriptor == "Landroidx/compose/runtime/MutableState;" } &&
-                    b.calls.any { it.owner == "java/lang/Boolean" && it.name == "booleanValue" }
-            } == true
+            method.owner == objectType(config) && index.body(method)?.let(::readsDark) == true
         }.map { HostThemeTargets(config, it) } }, "reactive dark theme")
     }
 

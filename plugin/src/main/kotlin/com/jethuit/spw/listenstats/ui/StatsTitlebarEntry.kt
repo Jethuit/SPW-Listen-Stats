@@ -22,7 +22,7 @@ import androidx.compose.ui.unit.dp
 import com.xuncorp.spw.workshop.api.hook.ComposableHook
 import com.xuncorp.spw.workshop.api.hook.UiHookCall
 
-/** Structurally discovered call site, immediately before the Quick button. */
+/** Append after the always-called debug caption in the native button row. */
 object StatsTitlebarEntry {
     const val ICON_RESOURCE = "/com/jethuit/spw/listenstats/icons/stats-entry.svg"
 

@@ -14,6 +14,7 @@ fun main(args: Array<String>) {
     val targets = HostUiDiscovery.discover(index)
     println("OFFLINE host=$path full scan_ms=${(System.nanoTime() - scanStarted) / 1_000_000}")
     check(targets.caption != null && targets.theme != null && targets.warnings.isEmpty())
+    check(index.body(targets.caption!!.entry.target)?.composeTrace?.contains(".DebugCaptionButton (") == true)
     val prepareStarted = System.nanoTime()
     val bridge = HostUiBridge(targets, HostUiBridge::class.java.classLoader)
     println("OFFLINE host=$path prepare_ms=${(System.nanoTime() - prepareStarted) / 1_000_000}")
