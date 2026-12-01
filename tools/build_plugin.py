@@ -27,7 +27,7 @@ TOOLS = BUILD / 'tools'
 PLUGIN_SRC = ROOT / 'plugin' / 'src' / 'main' / 'kotlin'
 RESOURCES = ROOT / 'plugin' / 'src' / 'main' / 'resources'
 PLUGIN_ID = 'com.jethuit.spw.listenstats'
-PLUGIN_VERSION = '0.5.5-dev.2'
+PLUGIN_VERSION = '0.5.5-dev.3'
 PLUGIN_NAME = '听歌统计'
 PACKAGE_FILENAME = f'SPW-Stats-v{PLUGIN_VERSION}.spmod'
 PLUGIN_CLASS = 'com.jethuit.spw.listenstats.MainPlugin'
@@ -72,8 +72,8 @@ def compile_kotlin(jdk: Path, kotlinc: Path, host_jar: Path, output: Path) -> No
     if not sources:
         raise SystemExit('no Kotlin sources found')
     kotlin_home = kotlinc.parent.parent
-    # SPW 1.19.1 strips runtime.kotlin_module's package index while retaining
-    # class metadata. Rebuild only that compiler index from the current host.
+    # SPW strips some Kotlin package indexes while retaining class metadata.
+    # Rebuild those indexes for compilation against the current host.
     index_jar = TOOLS / 'spw-compose-compile-index.jar'
     index_classes = BUILD / 'host-index-tools'
     index_classes.mkdir(parents=True, exist_ok=True)
@@ -84,15 +84,11 @@ def compile_kotlin(jdk: Path, kotlinc: Path, host_jar: Path, output: Path) -> No
                     str(index_classes) + os.pathsep + str(kotlin_home / 'lib' / '*'),
                     'RestoreComposeIndex', str(host_jar), str(index_jar)], check=True)
     compose_plugin = kotlin_home / 'lib' / 'compose-compiler-plugin.jar'
-    sqlite_jar = TOOLS / 'sqlite-jdbc.jar'
     # Put the compiler's own stdlib first. The host jar also contains a Kotlin
     # stdlib, but compiling inline functions against it trips a compiler
     # inliner bug; the compiler stdlib has the same ABI at runtime.
     stdlib_jar = kotlin_home / 'lib' / 'kotlin-stdlib.jar'
-    classpath = str(stdlib_jar) + os.pathsep + os.pathsep.join(str(p) for p in saltui_jars())
-    classpath += os.pathsep + str(index_jar) + os.pathsep + str(host_jar)
-    if sqlite_jar.exists():
-        classpath += os.pathsep + str(sqlite_jar)
+    classpath = os.pathsep.join(map(str, [stdlib_jar, *lib_jars(host_jar), index_jar, host_jar]))
     # Invoke the compiler through java.exe: kotlinc.bat breaks when the
     # checkout path contains a space (this workspace is "E:\Code\spw status").
     command = [
@@ -154,7 +150,7 @@ def manifest_text() -> str:
     return '\r\n'.join(lines) + '\r\n\r\n'
 
 
-def package(classes: Path) -> Path:
+def package(classes: Path, host_jar: Path = TOOLS / 'spw-host.jar') -> Path:
     output_dir = BUILD / 'libs'
     target = output_dir / PACKAGE_FILENAME
     if target.exists():
@@ -168,7 +164,7 @@ def package(classes: Path) -> Path:
         for path in sorted(classes.rglob('*')):
             if path.is_file():
                 archive.write(path, 'classes/' + path.relative_to(classes).as_posix())
-        for jar in lib_jars():
+        for jar in lib_jars(host_jar):
             archive.write(jar, 'lib/' + jar.name)
     print('package', target, target.stat().st_size, 'bytes')
     return target
@@ -184,21 +180,34 @@ def saltui_jars() -> list[Path]:
     return jars
 
 
-def lib_jars() -> list[Path]:
+def host_provides_saltui(host_jar: Path) -> bool:
+    with zipfile.ZipFile(host_jar) as archive:
+        names = set(archive.namelist())
+    return {
+        'com/moriafly/salt/core/os/OS.class',
+        'com/moriafly/salt/ui/SaltTheme.class',
+        'com/moriafly/salt/ui/screen/BasicScreenKt.class',
+    } <= names
+
+
+def lib_jars(host_jar: Path = TOOLS / 'spw-host.jar') -> list[Path]:
     result = []
     sqlite_jar = TOOLS / 'sqlite-jdbc.jar'
     if sqlite_jar.exists():
         result.append(sqlite_jar)
-    result.extend(saltui_jars())
+    # Workshop loads packaged libraries before host classes. On SPW 1.20
+    # the old SaltUI jars shadow the host's Compose-compatible implementation.
+    if not host_provides_saltui(host_jar):
+        result.extend(saltui_jars())
     return result
 
 
-def install_tree(classes: Path) -> Path:
+def install_tree(classes: Path, host_jar: Path = TOOLS / 'spw-host.jar') -> Path:
     install = BUILD / 'install' / 'spw-listen-stats'
     if install.exists():
         shutil.rmtree(install)
     shutil.copytree(classes, install / 'classes')
-    jars = lib_jars()
+    jars = lib_jars(host_jar)
     if jars:
         library = install / 'lib'
         library.mkdir(parents=True, exist_ok=True)
@@ -219,8 +228,8 @@ def main() -> None:
     host_jar = ensure_host_jar(args.spw_dir)
     classes = BUILD / 'plugin-classes'
     compile_kotlin(jdk, kotlinc, host_jar, classes)
-    package_path = package(classes)
-    install = install_tree(classes)
+    package_path = package(classes, host_jar)
+    install = install_tree(classes, host_jar)
     if args.install_root:
         target = args.install_root / 'spw-listen-stats'
         if target.exists():

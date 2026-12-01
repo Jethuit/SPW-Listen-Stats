@@ -11,9 +11,8 @@
 
 - 项目：<https://github.com/Moriafly/SaltUI>
 - 许可证：Apache License 2.0
-- 打包版本：`io.github.moriafly:salt-ui-desktop:3.0.0-beta02`、`io.github.moriafly:salt-core-desktop:3.0.0-beta02`
-- 用途：宿主内嵌页的 `SaltTheme`、`verticalScroll` 等；jar 放在 `.spmod` 的 `lib/`，由 `tools/prepare_toolchain.py` 下载到 `build/tools/saltui/`，不提交 Git。
-- 宿主显示 Salt UI 3.0.0-SNAPSHOT / CMP 1.12.1；这里使用 Maven 上对应的 3.0.0-beta02 发布版。
+- 用途：宿主内嵌页的 `SaltTheme`、`BasicScreen`、`verticalScroll` 等。SPW 1.20 使用宿主内置实现。
+- 为缺少这些类的宿主构建时，`.spmod` 的 `lib/` 包含 `salt-ui-desktop:3.0.0-beta02` 和 `salt-core-desktop:3.0.0-beta02`。工具链在本地缓存 Maven 发布版。
 
 ## SQLite JDBC
 

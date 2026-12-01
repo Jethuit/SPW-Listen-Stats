@@ -7,10 +7,10 @@ If no path is given, the newest build/libs/*.spmod is used.
 
 from __future__ import annotations
 
+import argparse
 import glob
 import json
 import os
-import sys
 import zipfile
 from pathlib import Path
 
@@ -20,8 +20,6 @@ PLUGIN_CLASS = 'com.jethuit.spw.listenstats.MainPlugin'
 
 
 def find_package() -> Path:
-    if len(sys.argv) > 1:
-        return Path(sys.argv[1])
     candidates = sorted(glob.glob(str(ROOT / 'build' / 'libs' / '*.spmod')), key=os.path.getmtime)
     if not candidates:
         raise SystemExit('no .spmod found; run tools/build_plugin.py first')
@@ -29,7 +27,12 @@ def find_package() -> Path:
 
 
 def main() -> None:
-    package = find_package()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('package', nargs='?', type=Path)
+    parser.add_argument('--host-salt-ui', action='store_true',
+                        help='require the package to use Salt UI from its SPW host')
+    args = parser.parse_args()
+    package = args.package or find_package()
     if not package.is_file():
         raise SystemExit(f'missing package: {package}')
     with zipfile.ZipFile(package) as archive:
@@ -85,8 +88,11 @@ def main() -> None:
             assert settings[key]['type'] == kind and settings[key]['default_value'] == default, key
         libraries = sorted(n for n in names if n.startswith('lib/') and n.endswith('.jar'))
         assert 'lib/sqlite-jdbc.jar' in libraries, libraries
-        assert any(n.startswith('lib/salt-ui-desktop-') for n in libraries), libraries
-        assert any(n.startswith('lib/salt-core-desktop-') for n in libraries), libraries
+        has_salt_ui = any(n.startswith('lib/salt-ui-desktop-') for n in libraries)
+        has_salt_core = any(n.startswith('lib/salt-core-desktop-') for n in libraries)
+        assert has_salt_ui == has_salt_core, libraries
+        if args.host_salt_ui:
+            assert not has_salt_ui, libraries
         print(f'OK {package.name}: {len(names)} entries, permissions={sorted(permissions)}, libs={libraries}')
 
 

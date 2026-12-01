@@ -24,7 +24,8 @@ public final class RestoreComposeIndex {
         try (var host = new JarFile(args[0])) {
             for (var entry : Collections.list(host.entries())) {
                 String path = entry.getName();
-                if ((!path.startsWith("androidx/compose/runtime/") && !foundationParts.contains(path)) || !path.endsWith(".class") ||
+                if ((!path.startsWith("androidx/compose/runtime/") && !foundationParts.contains(path) &&
+                        !path.startsWith("com/moriafly/salt/ui/")) || !path.endsWith(".class") ||
                     path.startsWith("androidx/compose/runtime/saveable/") ||
                     path.startsWith("androidx/compose/runtime/retain/") ||
                     path.startsWith("androidx/compose/runtime/annotation/")) continue;
@@ -61,6 +62,6 @@ public final class RestoreComposeIndex {
             jar.write(ModuleMappingKt.serializeToByteArray(module.build(), MetadataVersion.INSTANCE, 0));
             jar.closeEntry();
         }
-        System.out.println("Compose compile index: " + count[0] + " package parts; no runtime classes bundled");
+        System.out.println("Host compile index: " + count[0] + " package parts; no runtime classes bundled");
     }
 }
