@@ -27,7 +27,7 @@ TOOLS = BUILD / 'tools'
 PLUGIN_SRC = ROOT / 'plugin' / 'src' / 'main' / 'kotlin'
 RESOURCES = ROOT / 'plugin' / 'src' / 'main' / 'resources'
 PLUGIN_ID = 'com.jethuit.spw.listenstats'
-PLUGIN_VERSION = '0.5.5-dev.3'
+PLUGIN_VERSION = '0.5.5-dev.4'
 PLUGIN_NAME = '听歌统计'
 PACKAGE_FILENAME = f'SPW-Stats-v{PLUGIN_VERSION}.spmod'
 PLUGIN_CLASS = 'com.jethuit.spw.listenstats.MainPlugin'
@@ -64,6 +64,18 @@ def ensure_host_jar(spw_dir: Path) -> Path:
     return jar
 
 
+def restore_compile_index(jdk: Path, kotlin_home: Path, host_jar: Path, index_jar: Path, index_classes: Path) -> None:
+    # SPW strips some Kotlin package indexes while retaining class metadata.
+    # Rebuild those indexes for compilation against the current host.
+    index_classes.mkdir(parents=True, exist_ok=True)
+    subprocess.run([str(jdk / 'bin' / 'javac.exe'), '-encoding', 'UTF-8',
+                    '-cp', str(kotlin_home / 'lib' / '*'), '-d', str(index_classes),
+                    str(ROOT / 'tools' / 'RestoreComposeIndex.java')], check=True)
+    subprocess.run([str(jdk / 'bin' / 'java.exe'), '-cp',
+                    str(index_classes) + os.pathsep + str(kotlin_home / 'lib' / '*'),
+                    'RestoreComposeIndex', str(host_jar), str(index_jar)], check=True)
+
+
 def compile_kotlin(jdk: Path, kotlinc: Path, host_jar: Path, output: Path) -> None:
     if output.exists():
         shutil.rmtree(output)
@@ -72,17 +84,8 @@ def compile_kotlin(jdk: Path, kotlinc: Path, host_jar: Path, output: Path) -> No
     if not sources:
         raise SystemExit('no Kotlin sources found')
     kotlin_home = kotlinc.parent.parent
-    # SPW strips some Kotlin package indexes while retaining class metadata.
-    # Rebuild those indexes for compilation against the current host.
     index_jar = TOOLS / 'spw-compose-compile-index.jar'
-    index_classes = BUILD / 'host-index-tools'
-    index_classes.mkdir(parents=True, exist_ok=True)
-    subprocess.run([str(jdk / 'bin' / 'javac.exe'), '-encoding', 'UTF-8',
-                    '-cp', str(kotlin_home / 'lib' / '*'), '-d', str(index_classes),
-                    str(ROOT / 'tools' / 'RestoreComposeIndex.java')], check=True)
-    subprocess.run([str(jdk / 'bin' / 'java.exe'), '-cp',
-                    str(index_classes) + os.pathsep + str(kotlin_home / 'lib' / '*'),
-                    'RestoreComposeIndex', str(host_jar), str(index_jar)], check=True)
+    restore_compile_index(jdk, kotlin_home, host_jar, index_jar, BUILD / 'host-index-tools')
     compose_plugin = kotlin_home / 'lib' / 'compose-compiler-plugin.jar'
     # Put the compiler's own stdlib first. The host jar also contains a Kotlin
     # stdlib, but compiling inline functions against it trips a compiler
@@ -119,12 +122,13 @@ def compile_kotlin(jdk: Path, kotlinc: Path, host_jar: Path, output: Path) -> No
             shutil.copyfile(resource, target)
 
 
-def manifest_text() -> str:
+def manifest_text(host_series: str = '1.20') -> str:
     entries = [
         ('Manifest-Version', '1.0'),
         ('Plugin-Class', PLUGIN_CLASS),
         ('Plugin-Id', PLUGIN_ID),
         ('Plugin-Version', PLUGIN_VERSION),
+        ('Plugin-Spw-Series', host_series),
         ('Plugin-Provider', 'Jethuit'),
         ('Plugin-Name', PLUGIN_NAME),
         ('Plugin-Description', 'Salt Player for Windows 的听歌时长、年度足迹与歌曲排行统计'),
@@ -157,7 +161,9 @@ def package(classes: Path, host_jar: Path = TOOLS / 'spw-host.jar') -> Path:
         raise SystemExit(f'Package already exists; use a new version instead of overwriting: {target}')
     manifest = classes / 'META-INF' / 'MANIFEST.MF'
     manifest.parent.mkdir(parents=True, exist_ok=True)
-    manifest.write_text(manifest_text(), encoding='utf-8', newline='')
+    host_series = '1.20' if host_provides_saltui(host_jar) else '1.19'
+    manifest.write_text(manifest_text(host_series), encoding='utf-8', newline='')
+    (manifest.parent / 'listenstats-spw-series').write_text(host_series, encoding='ascii')
     output_dir.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(target, 'x', zipfile.ZIP_DEFLATED) as archive:
         archive.writestr('META-INF/MANIFEST.MF', 'Manifest-Version: 1.0\r\n\r\n')

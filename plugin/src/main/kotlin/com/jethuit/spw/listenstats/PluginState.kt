@@ -13,5 +13,7 @@ object PluginState {
 
     @Volatile var pluginVersion: String = "unknown"
     @Volatile var discoveryStatus: String = "not started"
+    @Volatile var uiCompatibilityWarning: String? = null
+    @Volatile var statisticsFirstDrawAt: java.time.Instant? = null
     @Volatile var registeredHooks: Set<String> = emptySet()
 }

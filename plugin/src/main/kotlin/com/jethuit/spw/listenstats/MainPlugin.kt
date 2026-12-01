@@ -21,6 +21,8 @@ import com.jethuit.spw.listenstats.ui.StatsPageHook
 import com.jethuit.spw.listenstats.ui.HostUiBridge
 import com.jethuit.spw.listenstats.ui.HostUiRuntime
 import com.jethuit.spw.listenstats.ui.HostUiIntegration
+import com.jethuit.spw.listenstats.ui.HostUiCompatibility
+import com.jethuit.spw.listenstats.ui.IncompatibleStatisticsUi
 import com.jethuit.spw.listenstats.ui.HostBytecodeIndex
 import com.jethuit.spw.listenstats.ui.StatsHostTransitionHooks
 import com.jethuit.spw.listenstats.ui.HookFailurePolicy
@@ -54,6 +56,8 @@ class MainPlugin(
         integration = HostUiIntegration(
             source = {
                 checkUiPermission()
+                val compatibility = HostUiCompatibility.check(pluginContext.spwVersion, javaClass.classLoader, host.classLoader)
+                PluginLog.info("Host UI compatibility: $compatibility")
                 HostBytecodeIndex.source(host).also { PluginLog.info("Host bytecode source: $it") }
             },
             loader = host.classLoader,
@@ -77,7 +81,10 @@ class MainPlugin(
                 // of internal UI integration, including permission failures.
                 uiStartup.complete(Unit)
                 PluginLog.error("Structural host UI discovery/installation failed", failure)
-                WorkshopApi.ui.toast("听歌记录已启用，但统计页面接入失败，请在插件配置中写入诊断日志",
+                val guidance = (failure as? IncompatibleStatisticsUi)?.guidance
+                PluginState.uiCompatibilityWarning = guidance
+                WorkshopApi.ui.toast(guidance?.let { "听歌记录已启用。$it" }
+                    ?: "听歌记录已启用，但统计页面接入失败，请在插件配置中写入诊断日志",
                     WorkshopApi.Ui.ToastType.Warning)
             },
             report = { status -> PluginState.discoveryStatus = status; PluginLog.info("Host UI discovery: $status") }
@@ -203,6 +210,8 @@ class MainPlugin(
         // The installation clears registeredHooks after its queued EDT release actually succeeds.
         integration = null
         PluginState.discoveryStatus = "stopped"
+        PluginState.uiCompatibilityWarning = null
+        PluginState.statisticsFirstDrawAt = null
     }
 
     companion object {
@@ -210,7 +219,9 @@ class MainPlugin(
         fun openStats() {
             PluginLog.info("openStats requested from preference")
             javax.swing.SwingUtilities.invokeLater {
-                StatsNavigationHooks.openStats()
+                val warning = PluginState.uiCompatibilityWarning
+                if (warning == null) StatsNavigationHooks.openStats()
+                else WorkshopApi.ui.toast(warning, WorkshopApi.Ui.ToastType.Warning)
             }
         }
 
@@ -272,6 +283,7 @@ class MainPlugin(
                         appendLine("databaseCandidates=${com.jethuit.spw.listenstats.data.StatsStore.diagnosticCandidates()}")
                         appendLine("sourceId=$source; registeredHooks=${PluginState.registeredHooks} (registration only)")
                         appendLine("hostUiDiscovery=${PluginState.discoveryStatus}; hostUiTargets=${HostUiRuntime.current?.targets ?: "unavailable"}")
+                        appendLine("uiCompatibilityWarning=${PluginState.uiCompatibilityWarning}; statisticsFirstDrawAt=${PluginState.statisticsFirstDrawAt}")
                         appendLine(HostUiRuntime.current?.songPlayback?.diagnostics()
                             ?: "singleSongTarget=inactive; insertNextTarget=inactive")
                         appendLine("materialBridgeActive=${com.jethuit.spw.listenstats.ui.StatsHostState.materialBridgeAvailable}; pageIsolationHook=${HostUiRuntime.current?.targets?.layer ?: "unavailable"}")

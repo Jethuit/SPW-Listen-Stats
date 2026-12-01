@@ -49,6 +49,7 @@ object StatsHostState {
 
     fun open() {
         StatsNavigationHooks.clearForwardReturn()
+        com.jethuit.spw.listenstats.PluginState.statisticsFirstDrawAt = null
         closeTicket++
         closing = false
         exitMotion = StatsExitMotion.Return

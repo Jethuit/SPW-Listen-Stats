@@ -26,7 +26,8 @@ class UpdateChecker(
     private val currentVersion: String,
     private val stateFile: Path,
     private val enabled: () -> Boolean,
-    private val fetch: () -> ReleaseLookup = GitHubReleases::fetch,
+    private val hostSeries: String,
+    private val fetch: () -> ReleaseLookup = { GitHubReleases.fetch(hostSeries) },
     private val clock: () -> Long = System::currentTimeMillis,
     private val changed: (UpdateNotice) -> Unit = {},
     private val notify: (GitHubRelease) -> Unit = {}
@@ -42,6 +43,7 @@ class UpdateChecker(
         runCatching {
             if (Files.isRegularFile(stateFile)) {
                 val data = Json.parseToJsonElement(Files.readString(stateFile)).jsonObject
+                if (data["hostSeries"]?.jsonPrimitive?.contentOrNull != hostSeries) return@runCatching
                 lastAttempt = data["lastAttempt"]?.jsonPrimitive?.longOrNull?.coerceAtLeast(0) ?: 0L
                 lastNotified = data["lastNotified"]?.jsonPrimitive?.contentOrNull
                     ?.takeIf { PluginVersion.parse(it) != null }
@@ -51,6 +53,8 @@ class UpdateChecker(
                 if (tag != null && version != null && checkedAt > 0) {
                     cachedTag = tag
                     notice = describe(GitHubRelease(tag, version), checkedAt)
+                } else if (tag == null && checkedAt > 0) {
+                    notice = noCompatible(checkedAt)
                 }
             }
         }.onFailure { PluginLog.info("update-check cache unavailable; using empty state") }
@@ -83,6 +87,11 @@ class UpdateChecker(
                         PluginLog.info("automatic update check failed: ${result.message}")
                     }
                 }
+                ReleaseLookup.NoCompatible -> {
+                    cachedTag = null
+                    publish(noCompatible(clock()))
+                    persist()
+                }
                 is ReleaseLookup.Found -> {
                     val next = describe(result.release, clock())
                     if (next.error && !manual) { publish(previous); return }
@@ -102,6 +111,9 @@ class UpdateChecker(
         }
     }
 
+    private fun noCompatible(checkedAt: Long) =
+        UpdateNotice(message = "当前 SPW 暂无兼容的正式版本", checkedAt = checkedAt)
+
     private fun describe(release: GitHubRelease, checkedAt: Long): UpdateNotice {
         val current = PluginVersion.parse(currentVersion)
             ?: return UpdateNotice(message = "当前插件版本无法比较，请打开发布页核对。", error = true)
@@ -117,6 +129,7 @@ class UpdateChecker(
     private fun persist() {
         runCatching {
             DataFiles.writeAtomic(stateFile, buildJsonObject {
+                put("hostSeries", hostSeries)
                 put("lastAttempt", lastAttempt)
                 put("checkedAt", notice.checkedAt)
                 cachedTag?.let { put("lastRelease", it) }

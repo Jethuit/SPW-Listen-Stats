@@ -4,6 +4,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import com.jethuit.spw.listenstats.PluginState
+import java.time.Instant
 
 /**
  * Appended after the host navigation root. When opened, it renders inside the
@@ -13,7 +16,12 @@ import androidx.compose.ui.Modifier
 fun StatsOverlay() {
     CaptureHostNavigator()
     if (!StatsHostState.visible) return
-    Box(Modifier.fillMaxSize()) {
+    Box(Modifier.fillMaxSize().drawWithContent {
+        drawContent()
+        if (!StatsHostState.closing && PluginState.statisticsFirstDrawAt == null) {
+            PluginState.statisticsFirstDrawAt = Instant.now()
+        }
+    }) {
         ListenStatsApp()
     }
 }

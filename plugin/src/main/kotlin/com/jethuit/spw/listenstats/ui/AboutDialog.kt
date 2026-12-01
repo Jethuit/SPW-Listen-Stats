@@ -234,6 +234,7 @@ fun AboutDialog(onClose: () -> Unit) {
                             update.checking -> "正在检查…"
                             update.error -> "检查失败"
                             update.hasUpdate -> "有可用更新"
+                            update.checkedAt > 0 && update.releaseVersion == null -> update.message
                             update.checkedAt > 0 -> "已是最新版本"
                             else -> "尚未检查"
                         }, style = AppType.bodySmall.copy(color = when {

@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import importlib.util
+import argparse
 import hashlib
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -13,6 +16,9 @@ builder = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(builder)
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--spw-dir', type=Path, default=builder.DEFAULT_SPW_DIR)
+    args = parser.parse_args()
     filename = builder.PACKAGE_FILENAME
     source = ROOT / 'build/libs' / filename
     if not source.is_file():
@@ -24,6 +30,9 @@ def main() -> None:
     output = ROOT / 'build/releases' / f'v{builder.PLUGIN_VERSION}'
     if output.exists():
         raise SystemExit(f'Release directory already exists; preserve its assets: {output}')
+    subprocess.run([sys.executable, ROOT / 'tests/spmod-structure.py', source], check=True, cwd=ROOT)
+    subprocess.run([sys.executable, ROOT / 'tests/check-packaged-page.py', source,
+                    '--spw-dir', args.spw_dir], check=True, cwd=ROOT)
     output.mkdir(parents=True, exist_ok=False)
     target = output / filename
     shutil.copy2(source, target)

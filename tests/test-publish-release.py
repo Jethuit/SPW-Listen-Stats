@@ -35,23 +35,28 @@ class FakeGitHub:
             self.release['html_url'] = 'https://github.com/Jethuit/SPW-Listen-Stats/releases/tag/v1.2.3'
         return self.release
 
-    def upload(self, release_id, name, data):
+    def upload(self, release_id, name, data, label=''):
         self.writes.append(('UPLOAD', name))
-        asset = dict(name=name, state='uploaded', size=len(data), digest='sha256:' + hashlib.sha256(data).hexdigest())
+        asset = dict(name=name, state='uploaded', size=len(data), label=label,
+                     digest='sha256:' + hashlib.sha256(data).hexdigest())
         self.assets.append(asset)
         return asset
 
 
 class PublisherTests(unittest.TestCase):
     def setUp(self):
+        self.prepare('1.19')
+        self.notes = '# Synthetic release'
+        self.client = FakeGitHub()
+
+    def prepare(self, series):
         output = io.BytesIO()
         with zipfile.ZipFile(output, 'w') as archive:
             archive.writestr('classes/META-INF/MANIFEST.MF',
-                'Plugin-Version: 1.2.3\r\nPlugin-Id: com.jethuit.spw.listenstats\r\n\r\n')
+                f'Plugin-Version: 1.2.3\r\nPlugin-Id: com.jethuit.spw.listenstats\r\nPlugin-Spw-Series: {series}\r\n\r\n')
+            archive.writestr('classes/META-INF/listenstats-spw-series', series)
         self.data = output.getvalue()
         self.request = dict(version='1.2.3', package_size=len(self.data), package_sha256=hashlib.sha256(self.data).hexdigest())
-        self.notes = '# Synthetic release'
-        self.client = FakeGitHub()
 
     def run_publish(self):
         return publisher.publish(self.client, self.request, self.data, self.notes, COMMIT)
@@ -87,6 +92,14 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual([write[0] for write in self.client.writes], ['POST', 'UPLOAD', 'UPLOAD', 'PATCH'])
         self.assertFalse(self.client.release['draft'])
         self.assertEqual(self.client.release['target_commitish'], COMMIT)
+        self.assertEqual(self.client.release['make_latest'], 'true')
+        self.assertEqual(self.client.assets[0]['label'], 'SPW 1.19.x')
+
+    def test_120_asset_is_labelled_and_does_not_replace_legacy_latest(self):
+        self.prepare('1.20')
+        self.run_publish()
+        self.assertEqual(self.client.assets[0]['label'], 'SPW 1.20.x')
+        self.assertEqual(self.client.release['make_latest'], 'false')
 
     def test_published_release_is_never_modified(self):
         self.client.release = dict(draft=False)
@@ -113,7 +126,7 @@ class PublisherTests(unittest.TestCase):
     def test_own_interrupted_draft_resumes_without_replacing_assets(self):
         self.client.release = dict(id=42, draft=True, author={'login': publisher.BOT},
             target_commitish=COMMIT, body=self.notes + '\n\n<!-- spw-release-sha256: ' + self.request['package_sha256'] + ' -->')
-        self.client.upload(42, 'SPW-Stats-v1.2.3.spmod', self.data)
+        self.client.upload(42, 'SPW-Stats-v1.2.3.spmod', self.data, 'SPW 1.19.x')
         self.client.writes.clear()
         self.run_publish()
         self.assertEqual([write[0] for write in self.client.writes], ['UPLOAD', 'PATCH'])

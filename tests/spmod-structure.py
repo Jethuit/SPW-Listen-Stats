@@ -93,6 +93,10 @@ def main() -> None:
         assert has_salt_ui == has_salt_core, libraries
         if args.host_salt_ui:
             assert not has_salt_ui, libraries
+        if series := fields.get('Plugin-Spw-Series'):
+            assert series in ('1.19', '1.20'), fields
+            assert archive.read('classes/META-INF/listenstats-spw-series').decode('ascii').strip() == series
+            assert has_salt_ui == (series == '1.19'), libraries
         print(f'OK {package.name}: {len(names)} entries, permissions={sorted(permissions)}, libs={libraries}')
 
 
