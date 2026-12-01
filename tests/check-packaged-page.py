@@ -28,7 +28,7 @@ work.mkdir(parents=True, exist_ok=True)
 jdk = builder.find_jdk()
 java = jdk / 'bin/java.exe'
 kotlin = builder.find_kotlinc().parent.parent / 'lib'
-host = args.host_jar or builder.ensure_host_jar(args.spw_dir)
+host = args.host_jar or args.spw_dir / 'app/ffmpeg-x64.dll'
 host_version = args.host_version or ET.parse(args.spw_dir / 'app/.jpackage.xml').getroot().findtext('app-version')
 if not host_version:
     parser.error('SPW version could not be read from the host installation')

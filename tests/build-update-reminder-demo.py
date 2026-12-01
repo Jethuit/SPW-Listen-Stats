@@ -59,13 +59,13 @@ def main() -> None:
     shutil.copytree(sources, demo_sources)
     package_root = demo_sources / 'com/jethuit/spw/listenstats'
     updates = package_root / 'updates/Updates.kt'
+    metadata = f'{{"tag_name":"v{demo[1]}","draft":false,"prerelease":false}}'
     replace_once(updates, 'val path = DataFiles.directory().resolve("update-check.json")',
         'val path = java.nio.file.Path.of(System.getProperty("java.io.tmpdir"), '
         '"spw-listenstats-update-demo-${java.util.UUID.randomUUID()}.json")'
         '.also { it.toFile().deleteOnExit() }')
     replace_once(updates, 'UpdateChecker(version, path,',
-        f'UpdateChecker(version, path, fetch = {{ ReleaseLookup.Found(GitHubRelease("v{demo[1]}", '
-        f'checkNotNull(PluginVersion.parse("{demo[1]}")))) }},')
+        f'UpdateChecker(version, path, fetch = {{ GitHubReleases.decode(200, """{metadata}""") }},')
     replace_once(updates, 'status.value = it },', 'status.value = it.copy(releaseUrl = ReleasesUrl) },')
     replace_once(updates, 'toast("听歌统计有新正式版本', 'toast("[更新演示] 听歌统计有新正式版本')
     replace_once(updates, 'delay(30_000)', 'delay(10_000)')
@@ -97,7 +97,7 @@ def main() -> None:
             if version == args.demo_version:
                 nested = [archive.read(n) for n in archive.namelist()
                           if n.startswith('classes/com/jethuit/spw/listenstats/updates/Updates') and n.endswith('.class')]
-                assert any(f'v{demo[1]}'.encode('utf-8') in data for data in nested)
+                assert any(metadata.encode('utf-8') in data for data in nested)
                 assert any('[更新演示]'.encode('utf-8') in data for data in nested)
         packages.append(package)
 

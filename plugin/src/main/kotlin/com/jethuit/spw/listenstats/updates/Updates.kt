@@ -22,11 +22,9 @@ object Updates {
         val owner = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         scope = owner
         val version = PluginState.pluginVersion
-        val hostSeries = PluginVersion.parse(PluginState.spwVersion)?.series.orEmpty()
         val path = DataFiles.directory().resolve("update-check.json")
         val checker = owner.async {
             UpdateChecker(version, path,
-                hostSeries = hostSeries,
                 enabled = { (Prefs.microsoftStoreEdition() == true).also { remindersEnabled = it } },
                 changed = { if (scope === owner) status.value = it },
                 notify = { release -> SwingUtilities.invokeLater {

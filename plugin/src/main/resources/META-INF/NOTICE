@@ -15,8 +15,8 @@ SaltUI (salt-ui-desktop and salt-core-desktop), version 3.0.0-beta02
 Project: https://github.com/Moriafly/SaltUI
 Author: Moriafly and contributors
 License: Apache License 2.0; see META-INF/licenses/Apache-2.0.txt.
-Builds for older hosts without SaltUI include the unmodified upstream JARs in
-lib/. Builds for hosts with SaltUI use the host implementation.
+The SaltUI JARs are included in lib/. The Salt UI default fling constructor is
+modified to use Salt UI's own 1x duration scale accessor for SPW compatibility.
 
 sqlite-jdbc, version 3.50.3.0
 Project: https://github.com/xerial/sqlite-jdbc

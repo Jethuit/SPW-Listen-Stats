@@ -17,7 +17,7 @@ spec.loader.exec_module(builder)
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--spw-dir', type=Path, default=builder.DEFAULT_SPW_DIR)
+    parser.add_argument('--spw-dir', type=Path, action='append')
     args = parser.parse_args()
     filename = builder.PACKAGE_FILENAME
     source = ROOT / 'build/libs' / filename
@@ -31,8 +31,9 @@ def main() -> None:
     if output.exists():
         raise SystemExit(f'Release directory already exists; preserve its assets: {output}')
     subprocess.run([sys.executable, ROOT / 'tests/spmod-structure.py', source], check=True, cwd=ROOT)
-    subprocess.run([sys.executable, ROOT / 'tests/check-packaged-page.py', source,
-                    '--spw-dir', args.spw_dir], check=True, cwd=ROOT)
+    for spw_dir in args.spw_dir or [builder.DEFAULT_SPW_DIR]:
+        subprocess.run([sys.executable, ROOT / 'tests/check-packaged-page.py', source,
+                        '--spw-dir', spw_dir], check=True, cwd=ROOT)
     output.mkdir(parents=True, exist_ok=False)
     target = output / filename
     shutil.copy2(source, target)

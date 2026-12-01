@@ -1,6 +1,5 @@
 package com.jethuit.spw.listenstats.ui
 
-import com.jethuit.spw.listenstats.updates.PluginVersion
 import java.lang.invoke.MethodType
 import java.lang.reflect.Modifier
 
@@ -9,20 +8,11 @@ class IncompatibleStatisticsUi(val guidance: String, cause: Throwable? = null) :
 
 object HostUiCompatibility {
     fun check(hostVersion: String, pluginLoader: ClassLoader, hostLoader: ClassLoader): String {
-        val target = pluginLoader.getResourceAsStream("META-INF/listenstats-spw-series")
-            ?.bufferedReader()?.use { it.readText().trim() }
-        val hostSeries = PluginVersion.parse(hostVersion)?.series
-        val guidance = "SPW ${hostSeries?.let { "$it.x" } ?: hostVersion} 的统计页面不可用，请选用对应宿主的安装包"
-        if (target !in setOf("1.19", "1.20") || target != hostSeries) {
-            throw IncompatibleStatisticsUi("$guidance（本包适配 SPW ${target?.let { "$it.x" } ?: "未声明"}）")
-        }
+        val guidance = "无法接入 SPW $hostVersion 的统计页面，请在插件配置中写入诊断日志"
         try {
             fun saltUi(name: String): Class<*> {
                 val actual = Class.forName(name, false, pluginLoader)
-                val hostClass = try { Class.forName(name, false, hostLoader) }
-                catch (_: ClassNotFoundException) { null }
-                check(if (target == "1.20") actual === hostClass
-                    else hostClass == null && actual.classLoader === pluginLoader) {
+                check(actual.classLoader === pluginLoader) {
                     "Unexpected Salt UI class origin: $name (${actual.protectionDomain.codeSource?.location})"
                 }
                 return actual
@@ -37,10 +27,11 @@ object HostUiCompatibility {
             val scroll = saltUi("com.moriafly.salt.ui.ScrollKt")
             checkMethod(scroll, "verticalScroll\$default", "(Landroidx/compose/ui/Modifier;Lcom/moriafly/salt/ui/ScrollState;" +
                 "ZLandroidx/compose/foundation/gestures/FlingBehavior;ZILjava/lang/Object;)Landroidx/compose/ui/Modifier;", static = true)
-            val flingOwner = if (target == "1.20") "AbstractScrollableNodeKt" else "ScrollableKt"
-            val gestures = Class.forName("androidx.compose.foundation.gestures.$flingOwner", false, hostLoader)
-            checkMethod(gestures, "getDefaultScrollMotionDurationScale", "()Landroidx/compose/ui/MotionDurationScale;", static = true)
-            return "SPW $target.x; Salt UI=${theme.protectionDomain.codeSource?.location}"
+            val fling = saltUi("com.moriafly.salt.ui.gestures.cupertino.CupertinoFlingBehaviorKt")
+            checkMethod(fling, "getDefaultScrollMotionDurationScale", "()Landroidx/compose/ui/MotionDurationScale;", static = true)
+            val gestures = Class.forName("androidx.compose.foundation.gestures.AbstractScrollableNodeKt", false, hostLoader)
+            checkMethod(gestures, "getCanDragCalculation", "()Lkotlin/jvm/functions/Function1;", static = true)
+            return "SPW $hostVersion; Salt UI=${theme.protectionDomain.codeSource?.location}"
         } catch (failure: ReflectiveOperationException) {
             throw IncompatibleStatisticsUi(guidance, failure)
         } catch (failure: IllegalStateException) {

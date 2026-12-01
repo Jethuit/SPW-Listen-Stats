@@ -51,10 +51,8 @@ class GitHub:
                 return None
             raise
 
-    def upload(self, release_id: int, name: str, data: bytes, label: str = ''):
+    def upload(self, release_id: int, name: str, data: bytes):
         url = f'https://uploads.github.com/repos/{REPOSITORY}/releases/{release_id}/assets?name={quote(name)}'
-        if label:
-            url += f'&label={quote(label)}'
         return self.send('POST', url, data, 'application/octet-stream')
 
 
@@ -102,7 +100,7 @@ def download_package(client, request: dict) -> bytes:
     return result
 
 
-def validate_package(request: dict, data: bytes) -> str:
+def validate_package(request: dict, data: bytes) -> None:
     if len(data) != request['package_size'] or hashlib.sha256(data).hexdigest() != request['package_sha256']:
         raise ValueError('Prepared package checksum or size does not match')
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
@@ -110,20 +108,10 @@ def validate_package(request: dict, data: bytes) -> str:
         fields = dict(line.split(': ', 1) for line in manifest.splitlines() if ': ' in line)
         if fields.get('Plugin-Version') != request['version'] or fields.get('Plugin-Id') != 'com.jethuit.spw.listenstats':
             raise ValueError('Package manifest does not match the release')
-        series = fields.get('Plugin-Spw-Series')
-        # Keep the historical request usable for an already prepared v0.5.4 draft.
-        if series is None and request['version'] == '0.5.4':
-            return '1.19'
-        if series not in ('1.19', '1.20'):
-            raise ValueError('Package manifest must declare a supported SPW series')
-        series_file = archive.read('classes/META-INF/listenstats-spw-series').decode('ascii').strip()
-        if series_file != series:
-            raise ValueError('Package SPW series declarations do not match')
-        return series
 
 
 def publish(client, request: dict, data: bytes, notes: str, commit: str) -> str:
-    series = validate_package(request, data)
+    validate_package(request, data)
     if not re.fullmatch(r'[0-9a-f]{40}', commit) or not notes.strip():
         raise ValueError('Missing release commit or release notes')
     tag = f"v{request['version']}"
@@ -157,17 +145,11 @@ def publish(client, request: dict, data: bytes, notes: str, commit: str) -> str:
     for name, content in assets.items():
         asset = by_name.get(name)
         expected_digest = 'sha256:' + hashlib.sha256(content).hexdigest()
-        label = f'SPW {series}.x' if name == filename else ''
         if asset is None:
-            asset = client.upload(release_id, name, content, label)
-        legacy_without_label = request['version'] == '0.5.4' and not asset.get('label')
-        if (asset.get('state') != 'uploaded' or asset.get('size') != len(content) or
-                asset.get('digest') != expected_digest or
-                ((asset.get('label') or '') != label and not legacy_without_label)):
+            asset = client.upload(release_id, name, content)
+        if asset.get('state') != 'uploaded' or asset.get('size') != len(content) or asset.get('digest') != expected_digest:
             raise ValueError(f'Asset verification failed: {name}; refusing to replace it or publish the draft')
-    # Shipped 1.19 builds read /releases/latest and cannot filter by SPW series.
-    result = client.request('PATCH', f'releases/{release_id}',
-                            {'draft': False, 'make_latest': 'true' if series == '1.19' else 'false'})
+    result = client.request('PATCH', f'releases/{release_id}', {'draft': False, 'make_latest': 'true'})
     if result.get('draft') or result.get('author', {}).get('login') != BOT:
         raise ValueError('Release result does not have the expected bot author and publication state')
     return result['html_url']

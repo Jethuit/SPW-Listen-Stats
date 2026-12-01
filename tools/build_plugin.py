@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Build the 听歌统计 .spmod package without Gradle.
 
-The host installation ships its own fat jar (app/ffmpeg-x64.dll).  Compiling
-against exactly that jar keeps Kotlin, Compose and the Workshop API versions in
-lockstep with the running player.  The JDK 25 and Kotlin 2.4.20 toolchains are
-downloaded once by tools/prepare-toolchain.py; this script only consumes them.
+The host installation ships its own fat jar (app/ffmpeg-x64.dll). The common
+package compiles against the oldest local supported host API and runs against
+the installed player's Kotlin, Compose and Workshop runtime. The JDK 25 and
+Kotlin 2.4.20 toolchains are prepared by tools/prepare_toolchain.py.
 
 Usage:
     python tools/build_plugin.py [--spw-dir PATH] [--install-root PATH]
@@ -18,6 +18,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -27,7 +28,7 @@ TOOLS = BUILD / 'tools'
 PLUGIN_SRC = ROOT / 'plugin' / 'src' / 'main' / 'kotlin'
 RESOURCES = ROOT / 'plugin' / 'src' / 'main' / 'resources'
 PLUGIN_ID = 'com.jethuit.spw.listenstats'
-PLUGIN_VERSION = '0.5.5-dev.4'
+PLUGIN_VERSION = '0.5.5-dev.8'
 PLUGIN_NAME = '听歌统计'
 PACKAGE_FILENAME = f'SPW-Stats-v{PLUGIN_VERSION}.spmod'
 PLUGIN_CLASS = 'com.jethuit.spw.listenstats.MainPlugin'
@@ -86,12 +87,22 @@ def compile_kotlin(jdk: Path, kotlinc: Path, host_jar: Path, output: Path) -> No
     kotlin_home = kotlinc.parent.parent
     index_jar = TOOLS / 'spw-compose-compile-index.jar'
     restore_compile_index(jdk, kotlin_home, host_jar, index_jar, BUILD / 'host-index-tools')
+    baseline = TOOLS / 'spw-host-1.19.0.jar'
+    if baseline.is_file() and not baseline.samefile(host_jar):
+        host_jar = baseline
+        index_jar = TOOLS / 'spw-legacy-compose-compile-index.jar'
+        restore_compile_index(jdk, kotlin_home, host_jar, index_jar, BUILD / 'host-index-tools')
+    elif not baseline.is_file():
+        with zipfile.ZipFile(host_jar) as archive:
+            if 'com/moriafly/salt/ui/SaltTheme.class' in archive.namelist():
+                raise SystemExit('Building against SPW 1.20 needs a local 1.19 baseline. '
+                                 f'Use --spw-dir with a 1.19 installation or provide {baseline}.')
     compose_plugin = kotlin_home / 'lib' / 'compose-compiler-plugin.jar'
     # Put the compiler's own stdlib first. The host jar also contains a Kotlin
     # stdlib, but compiling inline functions against it trips a compiler
     # inliner bug; the compiler stdlib has the same ABI at runtime.
     stdlib_jar = kotlin_home / 'lib' / 'kotlin-stdlib.jar'
-    classpath = os.pathsep.join(map(str, [stdlib_jar, *lib_jars(host_jar), index_jar, host_jar]))
+    classpath = os.pathsep.join(map(str, [stdlib_jar, *lib_jars(), index_jar, host_jar]))
     # Invoke the compiler through java.exe: kotlinc.bat breaks when the
     # checkout path contains a space (this workspace is "E:\Code\spw status").
     command = [
@@ -122,13 +133,12 @@ def compile_kotlin(jdk: Path, kotlinc: Path, host_jar: Path, output: Path) -> No
             shutil.copyfile(resource, target)
 
 
-def manifest_text(host_series: str = '1.20') -> str:
+def manifest_text() -> str:
     entries = [
         ('Manifest-Version', '1.0'),
         ('Plugin-Class', PLUGIN_CLASS),
         ('Plugin-Id', PLUGIN_ID),
         ('Plugin-Version', PLUGIN_VERSION),
-        ('Plugin-Spw-Series', host_series),
         ('Plugin-Provider', 'Jethuit'),
         ('Plugin-Name', PLUGIN_NAME),
         ('Plugin-Description', 'Salt Player for Windows 的听歌时长、年度足迹与歌曲排行统计'),
@@ -154,23 +164,23 @@ def manifest_text(host_series: str = '1.20') -> str:
     return '\r\n'.join(lines) + '\r\n\r\n'
 
 
-def package(classes: Path, host_jar: Path = TOOLS / 'spw-host.jar') -> Path:
+def package(classes: Path, libraries: list[Path] | None = None) -> Path:
     output_dir = BUILD / 'libs'
     target = output_dir / PACKAGE_FILENAME
     if target.exists():
         raise SystemExit(f'Package already exists; use a new version instead of overwriting: {target}')
+    if libraries is None:
+        libraries = package_libraries()
     manifest = classes / 'META-INF' / 'MANIFEST.MF'
     manifest.parent.mkdir(parents=True, exist_ok=True)
-    host_series = '1.20' if host_provides_saltui(host_jar) else '1.19'
-    manifest.write_text(manifest_text(host_series), encoding='utf-8', newline='')
-    (manifest.parent / 'listenstats-spw-series').write_text(host_series, encoding='ascii')
+    manifest.write_text(manifest_text(), encoding='utf-8', newline='')
     output_dir.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(target, 'x', zipfile.ZIP_DEFLATED) as archive:
         archive.writestr('META-INF/MANIFEST.MF', 'Manifest-Version: 1.0\r\n\r\n')
         for path in sorted(classes.rglob('*')):
             if path.is_file():
                 archive.write(path, 'classes/' + path.relative_to(classes).as_posix())
-        for jar in lib_jars(host_jar):
+        for jar in libraries:
             archive.write(jar, 'lib/' + jar.name)
     print('package', target, target.stat().st_size, 'bytes')
     return target
@@ -186,38 +196,40 @@ def saltui_jars() -> list[Path]:
     return jars
 
 
-def host_provides_saltui(host_jar: Path) -> bool:
-    with zipfile.ZipFile(host_jar) as archive:
-        names = set(archive.namelist())
-    return {
-        'com/moriafly/salt/core/os/OS.class',
-        'com/moriafly/salt/ui/SaltTheme.class',
-        'com/moriafly/salt/ui/screen/BasicScreenKt.class',
-    } <= names
-
-
-def lib_jars(host_jar: Path = TOOLS / 'spw-host.jar') -> list[Path]:
+def lib_jars() -> list[Path]:
     result = []
     sqlite_jar = TOOLS / 'sqlite-jdbc.jar'
     if sqlite_jar.exists():
         result.append(sqlite_jar)
-    # Workshop loads packaged libraries before host classes. On SPW 1.20
-    # the old SaltUI jars shadow the host's Compose-compatible implementation.
-    if not host_provides_saltui(host_jar):
-        result.extend(saltui_jars())
+    result.extend(saltui_jars())
     return result
 
 
-def install_tree(classes: Path, host_jar: Path = TOOLS / 'spw-host.jar') -> Path:
+def package_libraries() -> list[Path]:
+    libraries = lib_jars()
+    salt_ui = next(path for path in libraries if path.name.startswith('salt-ui-desktop-'))
+    destination = BUILD / 'patched-libs'
+    destination.mkdir(parents=True, exist_ok=True)
+    patched = destination / salt_ui.name
+    java = find_jdk() / 'bin/java.exe'
+    compiler = find_kotlinc().parent.parent / 'lib'
+    with tempfile.TemporaryDirectory(dir=destination) as scratch:
+        staged = Path(scratch) / salt_ui.name
+        subprocess.run([java, '-cp', str(compiler / '*'), ROOT / 'tools/PatchSaltUiScroll.java',
+                        salt_ui, staged], check=True)
+        staged.replace(patched)
+    return [patched if path == salt_ui else path for path in libraries]
+
+
+def install_tree(classes: Path, libraries: list[Path]) -> Path:
     install = BUILD / 'install' / 'spw-listen-stats'
     if install.exists():
         shutil.rmtree(install)
     shutil.copytree(classes, install / 'classes')
-    jars = lib_jars(host_jar)
-    if jars:
+    if libraries:
         library = install / 'lib'
         library.mkdir(parents=True, exist_ok=True)
-        for jar in jars:
+        for jar in libraries:
             shutil.copyfile(jar, library / jar.name)
     return install
 
@@ -234,8 +246,9 @@ def main() -> None:
     host_jar = ensure_host_jar(args.spw_dir)
     classes = BUILD / 'plugin-classes'
     compile_kotlin(jdk, kotlinc, host_jar, classes)
-    package_path = package(classes, host_jar)
-    install = install_tree(classes, host_jar)
+    libraries = package_libraries()
+    package_path = package(classes, libraries)
+    install = install_tree(classes, libraries)
     if args.install_root:
         target = args.install_root / 'spw-listen-stats'
         if target.exists():

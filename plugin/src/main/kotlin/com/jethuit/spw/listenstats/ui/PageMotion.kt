@@ -96,7 +96,8 @@ fun StatsPageEnter(
     val hostFade = LocalStatsHostFade.current
     val finished by rememberUpdatedState(onExited)
     val entered by rememberUpdatedState(onEntered)
-    LaunchedEffect(enabled, exiting, exitMotion, hostFade) {
+    // The four-key overload is absent in SPW 1.19's Compose runtime.
+    LaunchedEffect(keys = arrayOf(enabled, exiting, exitMotion, hostFade)) {
         UiPerformanceProbe.mark("page_transition_start", "exiting=$exiting motion=$exitMotion animations=$enabled")
         val navigating = exiting && exitMotion == StatsExitMotion.Navigate
         val targetOffset = if (navigating) offset.value else IntOffset(0, if (exiting) StatsPageOffsetPixels else 0)

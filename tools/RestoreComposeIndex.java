@@ -24,8 +24,7 @@ public final class RestoreComposeIndex {
         try (var host = new JarFile(args[0])) {
             for (var entry : Collections.list(host.entries())) {
                 String path = entry.getName();
-                if ((!path.startsWith("androidx/compose/runtime/") && !foundationParts.contains(path) &&
-                        !path.startsWith("com/moriafly/salt/ui/")) || !path.endsWith(".class") ||
+                if ((!path.startsWith("androidx/compose/runtime/") && !foundationParts.contains(path)) || !path.endsWith(".class") ||
                     path.startsWith("androidx/compose/runtime/saveable/") ||
                     path.startsWith("androidx/compose/runtime/retain/") ||
                     path.startsWith("androidx/compose/runtime/annotation/")) continue;
