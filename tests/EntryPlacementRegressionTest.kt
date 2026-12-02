@@ -11,6 +11,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier as UiModifier
 import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.boundsInRoot
@@ -51,6 +54,63 @@ private class SidebarStyleCall(value: Any, content: Any) : UiHookCall() {
     override val thisObject: Any? = null
     override val arguments: List<Any> = listOf(value, content)
     override fun getArgument(name: String): Any = error("No named arguments needed")
+}
+
+// Same reflective signature as SPW, but selection adds a tint even after copying the style.
+internal enum class FixtureSidebarMode { Normal }
+internal class FixtureSidebarStyle(
+    val mode: FixtureSidebarMode, val dimensions: String,
+    private val normalColor: Long, private val selectedColor: Long,
+    private val selectedBackground: Long, private val hoverBackground: Long,
+    private val normalText: TextStyle, private val selectedText: TextStyle,
+    val shape: Shape, val indicator: Boolean
+) {
+    fun color(selected: Boolean) = if (selected) selectedColor else normalColor
+    fun text(selected: Boolean) = if (selected) selectedText else normalText
+    fun background(selected: Boolean, hovered: Boolean): Long {
+        FixtureSidebarHost.backgroundReads++
+        return when {
+            selected -> selectedBackground + 1
+            hovered -> hoverBackground
+            else -> 0
+        }
+    }
+}
+
+@Suppress("UNUSED_PARAMETER")
+internal object FixtureSidebarHost {
+    var backgroundReads = 0
+    val original = FixtureSidebarStyle(FixtureSidebarMode.Normal, "normal", 10, 20, 30, 40,
+        TextStyle.Default, TextStyle.Default, RectangleShape, true)
+    @JvmStatic val local = staticCompositionLocalOf { original }
+    @JvmStatic fun style(composer: Composer) = original
+    @JvmStatic fun row(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, dimensions: String) = Unit
+}
+
+private fun checkWindowRecreationWithChangedSidebarStyle() {
+    val host = FixtureSidebarHost
+    val selection = HostSidebarSelection(host.javaClass.declaredMethods.single { it.name == "row" })
+    val other = staticCompositionLocalOf { false }
+    var compositions = 0
+    SwingUtilities.invokeAndWait {
+        for (visible in listOf(false, true, true)) {
+            if (visible) StatsHostState.open() else StatsHostState.close()
+            val scene = ImageComposeScene(64, 64) {
+                val content: @Composable () -> Unit = {
+                    check(host.local.current === host.original && other.current)
+                    SideEffect { compositions++ }
+                }
+                selection.Provider(arrayOf(host.local provides host.original, other provides true), content)
+            }
+            try {
+                scene.render().close()
+                check(if (visible) host.backgroundReads > 0 else host.backgroundReads == 0)
+            } finally { scene.close() }
+        }
+        StatsHostState.close()
+    }
+    check(compositions >= 3)
+    println("PASS original sidebar style and other locals survive window recreation after a mask contract mismatch")
 }
 
 fun main() = runBlocking {
@@ -272,10 +332,11 @@ fun main() = runBlocking {
                     "unmounts=${unmounts.toList()}, listStates=${listStates.size}"
             }
             println("PASS both navigation directions retain every sidebar row and remembered list state without disposal/reload")
+            checkWindowRecreationWithChangedSidebarStyle()
         } finally {
             StatsEntryPlacement.stop(); StatsHostState.close()
             SwingUtilities.invokeAndWait { selectionScene.close() }
         }
     }
-    println("10 entry-placement regression groups passed; no real library, playback, or installed configuration used")
+    println("11 entry-placement regression groups passed; no real library, playback, or installed configuration used")
 }

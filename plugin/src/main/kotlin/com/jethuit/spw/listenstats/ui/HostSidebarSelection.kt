@@ -3,6 +3,7 @@
 package com.jethuit.spw.listenstats.ui
 
 import androidx.compose.runtime.*
+import com.jethuit.spw.listenstats.PluginLog
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 
@@ -45,7 +46,9 @@ class HostSidebarSelection(control: Method) {
     private val invokeContent = Class.forName("kotlin.jvm.functions.Function2", false, control.declaringClass.classLoader)
         .getMethod("invoke", Any::class.java, Any::class.java)
 
-    fun unselected(original: Any): Any {
+    private var reportedStyleFailure = false
+
+    private fun unselected(original: Any): Any {
         check(styleType.isInstance(original))
         val normalColor = color.invoke(original, false)
         val normalText = text.invoke(original, false)
@@ -68,7 +71,18 @@ class HostSidebarSelection(control: Method) {
         val styleIndex = values.indexOfFirst { it.compositionLocal === local }
         val original = values.getOrNull(styleIndex)?.value
         val active = StatsEntryPlacement.showSidebar && StatsHostState.visible && !StatsHostState.closing
-        val neutral = remember(original) { original?.let(::unselected) }
+        val neutral = if (active && original != null) remember(original) {
+            try {
+                unselected(original)
+            } catch (failure: Exception) {
+                // This copy only hides a highlight. Keep the host's provider and its content alive.
+                if (!reportedStyleFailure) {
+                    reportedStyleFailure = true
+                    PluginLog.error("Keeping original sidebar style; selection masking unavailable", failure)
+                }
+                null
+            }
+        } else null
         val effective = Array(values.size + 1) { index ->
             when {
                 index == values.size -> LocalUnmaskedSidebarStyle provides original
