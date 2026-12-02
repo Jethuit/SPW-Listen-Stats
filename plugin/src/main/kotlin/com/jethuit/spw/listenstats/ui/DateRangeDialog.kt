@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -52,6 +53,8 @@ import java.time.LocalDate
 import java.time.YearMonth
 import java.time.temporal.ChronoUnit
 import com.moriafly.salt.ui.rememberScrollState
+import com.moriafly.salt.ui.BasicButton
+import com.moriafly.salt.ui.ButtonColors
 import com.moriafly.salt.ui.verticalScroll
 
 private val WeekdayLabels = listOf("一", "二", "三", "四", "五", "六", "日")
@@ -402,23 +405,16 @@ private fun CalendarDay(
 @Composable
 private fun CalendarNavButton(pathData: String, description: String, onClick: () -> Unit) {
     val colors = LocalStatsColors.current
-    Surface(
+    BasicButton(
         onClick = onClick,
         modifier = Modifier
             .requiredSize(34.dp)
             .semantics { contentDescription = description },
         shape = AppShape(8.dp),
-        color = colors.controlBackground
+        colors = ButtonColors(colors.controlBackground, colors.muted, colors.controlBackground, colors.muted),
+        contentPadding = PaddingValues(0.dp)
     ) {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            AppIcon(
-                pathData,
-                colors.muted,
-                iconSize = 24.dp,
-                viewBoxSize = 24f,
-                positiveCoordinates = true
-            )
-        }
+        AppIcon(pathData, colors.muted, iconSize = 24.dp, viewBoxSize = 24f, positiveCoordinates = true)
     }
 }
 
@@ -431,18 +427,14 @@ private fun DialogButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Surface(
+    BasicButton(
         onClick = onClick,
         enabled = enabled,
-        modifier = modifier,
+        modifier = modifier.height(34.dp),
         shape = AppShape(8.dp),
-        color = if (enabled) background else background.copy(alpha = 0.55f)
+        colors = ButtonColors(background, foreground, background.copy(alpha = 0.55f), foreground),
+        contentPadding = PaddingValues(horizontal = 16.dp)
     ) {
-        Box(
-            Modifier.height(34.dp).padding(horizontal = 16.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(label, style = AppType.action.copy(color = foreground))
-        }
+        Text(label, style = AppType.action.copy(color = foreground))
     }
 }

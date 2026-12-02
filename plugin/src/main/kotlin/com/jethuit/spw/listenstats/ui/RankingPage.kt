@@ -62,6 +62,7 @@ import androidx.compose.ui.focus.focusRequester
 import com.moriafly.salt.ui.BasicButton
 import com.moriafly.salt.ui.ButtonColors
 import com.moriafly.salt.ui.ControlSize
+import com.moriafly.salt.ui.LocalContentColor
 import com.moriafly.salt.ui.button.PillButton
 import com.moriafly.salt.ui.SaltTheme
 import androidx.compose.ui.semantics.contentDescription
@@ -798,26 +799,16 @@ private fun PageArrowButton(
     onClick: () -> Unit
 ) {
     val colors = LocalStatsColors.current
-    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 0.dp) {
-        Surface(
-            onClick = { if (enabled) onClick() },
-            modifier = Modifier.semantics { contentDescription = description },
-            shape = AppShape(8.dp),
-            color = Color.Transparent
-        ) {
-            Box(
-                Modifier.size(34.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                AppIcon(
-                    pathData,
-                    if (enabled) colors.muted else colors.muted.copy(alpha = 0.45f),
-                    iconSize = 24.dp,
-                    viewBoxSize = 24f,
-                    positiveCoordinates = true
-                )
-            }
-        }
+    BasicButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier.size(34.dp).semantics { contentDescription = description },
+        shape = AppShape(8.dp),
+        colors = ButtonColors(Color.Transparent, colors.muted, Color.Transparent, colors.muted.copy(alpha = 0.45f)),
+        contentPadding = PaddingValues(0.dp)
+    ) {
+        AppIcon(pathData, LocalContentColor.current, iconSize = 24.dp,
+            viewBoxSize = 24f, positiveCoordinates = true)
     }
 }
 

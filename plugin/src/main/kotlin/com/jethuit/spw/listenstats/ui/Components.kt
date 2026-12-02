@@ -35,8 +35,6 @@ import com.moriafly.salt.ui.verticalScroll
 import com.jethuit.spw.listenstats.ui.StatsText as Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
@@ -295,7 +293,6 @@ fun SegmentedControl(
     iconOnly: Boolean = false
 ) {
     val colors = LocalStatsColors.current
-    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 0.dp) {
     Surface(
         modifier = Modifier.height(ControlHeight),
         color = colors.controlBackground,
@@ -313,44 +310,29 @@ fun SegmentedControl(
                     if (active) colors.selectedControlBackground else colors.hover,
                     tooltip = null
                 ) { background ->
-                    Surface(
+                    val foreground = if (active) colors.text else colors.muted
+                    BasicButton(
                         onClick = { onSelected(option.key) },
-                        modifier = Modifier.semantics { contentDescription = option.tooltip ?: option.label.orEmpty() },
+                        modifier = Modifier.height(ControlHeight - 6.dp)
+                            .then(if (iconOnly) Modifier.width(32.dp) else Modifier)
+                            .semantics {
+                                contentDescription = option.tooltip ?: option.label.orEmpty()
+                                this.selected = active
+                            },
                         shape = AppShape(5.dp),
-                        color = background,
-                        border = if (active) BorderStroke(1.dp, SolidColor(colors.line)) else null
+                        colors = ButtonColors(background, foreground, background, colors.muted),
+                        border = if (active) BorderStroke(1.dp, SolidColor(colors.line)) else null,
+                        contentPadding = PaddingValues(horizontal = if (iconOnly) 7.dp else 8.dp)
                     ) {
-                        Row(
-                            Modifier
-                                .height(ControlHeight - 6.dp)
-                                .padding(horizontal = if (iconOnly) 7.dp else 8.dp)
-                                .then(if (iconOnly) Modifier.width(18.dp) else Modifier),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            option.icon?.let {
-                                AppIcon(
-                                    it,
-                                    if (active) colors.text else colors.muted,
-                                    iconSize = 17.dp
-                                )
-                            }
-                            if (!iconOnly && option.label != null) {
-                                Text(
-                                    option.label,
-                                    style = AppType.tiny.copy(
-                                        color = if (active) colors.text else colors.muted
-                                    )
-                                )
-                            }
+                        option.icon?.let { AppIcon(it, foreground, iconSize = 17.dp) }
+                        if (!iconOnly && option.label != null) {
+                            Text(option.label, style = AppType.tiny.copy(color = foreground))
                         }
                     }
                 }
             }
         }
     }
-}
-
 }
 
 @Composable
@@ -397,12 +379,13 @@ fun SelectBox(
             )
         }
     ) {
-        Surface(
+        BasicButton(
             onClick = { expanded = true },
             modifier = Modifier.height(ControlHeight)
                 .then(if (fixedWidth != null) Modifier.width(fixedWidth) else Modifier),
             shape = AppShape(8.dp),
-            color = colors.controlBackground
+            colors = ButtonColors(colors.controlBackground, colors.text, colors.controlBackground, colors.muted),
+            contentPadding = PaddingValues(0.dp)
         ) {
             Row(
                 Modifier
@@ -457,30 +440,27 @@ fun SelectBox(
                                 verticalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
                                 options.forEach { (value, text) ->
-                                val isSelected = value == selected
-                                HoverColor(
-                                    if (isSelected) colors.controlBackground else Color.Transparent,
-                                    colors.hover
-                                ) { background ->
-                                    Surface(
-                                        onClick = {
-                                            expanded = false
-                                            onSelected(value)
-                                        },
-                                        modifier = Modifier.fillMaxWidth().height(34.dp),
-                                        shape = AppShape(5.dp),
-                                        color = background
-                                    ) {
-                                        Row(
-                                            Modifier.fillMaxWidth().padding(horizontal = 10.dp),
-                                            verticalAlignment = Alignment.CenterVertically
+                                    val isSelected = value == selected
+                                    HoverColor(
+                                        if (isSelected) colors.controlBackground else Color.Transparent,
+                                        colors.hover
+                                    ) { background ->
+                                        BasicButton(
+                                            onClick = {
+                                                expanded = false
+                                                onSelected(value)
+                                            },
+                                            modifier = Modifier.fillMaxWidth().height(ControlHeight)
+                                                .semantics { this.selected = isSelected },
+                                            shape = AppShape(5.dp),
+                                            colors = ButtonColors(background, colors.text, background, colors.muted),
+                                            contentPadding = PaddingValues(horizontal = 10.dp)
                                         ) {
                                             Text(
                                                 text,
+                                                modifier = Modifier.fillMaxWidth(),
                                                 maxLines = 1,
-                                                style = AppType.bodySmall.copy(
-                                                    color = colors.text
-                                                )
+                                                style = AppType.bodySmall.copy(color = colors.text)
                                             )
                                         }
                                     }
@@ -492,8 +472,6 @@ fun SelectBox(
             }
         }
     }
-}
-
 }
 
 private class SelectMenuPositionProvider(

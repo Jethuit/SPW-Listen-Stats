@@ -42,12 +42,8 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.toggleableState
-import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.unit.dp
 import com.jethuit.spw.listenstats.PluginLog
 import com.jethuit.spw.listenstats.PluginState
@@ -56,7 +52,7 @@ import com.jethuit.spw.listenstats.updates.Updates
 import com.moriafly.salt.ui.BasicButton
 import com.moriafly.salt.ui.ButtonColors
 import com.moriafly.salt.ui.ControlSize
-import com.moriafly.salt.ui.Switcher
+import com.moriafly.salt.ui.ItemSwitcher
 import com.moriafly.salt.ui.rememberScrollState
 import com.moriafly.salt.ui.verticalScroll
 import java.awt.Desktop
@@ -181,45 +177,28 @@ fun AboutDialog(onClose: () -> Unit) {
                     }
                     Surface(modifier = Modifier.fillMaxWidth(), color = colors.controlBackground,
                         shape = AppShape(8.dp), border = BorderStroke(1.dp, SolidColor(colors.line))) {
-                        BasicButton(
-                            onClick = {
-                                val previous = storeEdition
-                                if (previous != null && !saving) {
+                        ItemSwitcher(
+                            state = storeEdition == true,
+                            enabled = storeEdition != null && !saving,
+                            text = "自动检查更新",
+                            sub = "每天检查一次，检查失败时不打扰；Steam创意工坊渠道无需开启",
+                            onChange = { requested ->
+                                if (storeEdition != null && !saving) {
                                     saving = true
                                     error = null
                                     scope.launch {
                                         val saved = withContext(Dispatchers.IO) {
-                                            Prefs.setMicrosoftStoreEdition(!previous)
+                                            Prefs.setMicrosoftStoreEdition(requested)
                                         }
                                         if (saved) {
-                                            storeEdition = !previous
-                                            Updates.preferenceChanged(!previous)
-                                        }
-                                        else error = "设置保存失败，请重试。"
+                                            storeEdition = requested
+                                            Updates.preferenceChanged(requested)
+                                        } else error = "设置保存失败，请重试。"
                                         saving = false
                                     }
                                 }
-                            },
-                            enabled = storeEdition != null && !saving,
-                            modifier = Modifier.fillMaxWidth().semantics {
-                                role = Role.Switch
-                                toggleableState = if (storeEdition == true) ToggleableState.On else ToggleableState.Off
-                            },
-                            shape = AppShape(8.dp), size = ControlSize.Regular,
-                            colors = ButtonColors(colors.controlBackground, colors.text,
-                                colors.controlBackground, colors.muted),
-                            contentPadding = PaddingValues(12.dp)
-                        ) {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                verticalAlignment = Alignment.CenterVertically) {
-                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    StatsText("自动检查更新", style = AppType.body.copy(color = colors.text))
-                                    StatsText("每天检查一次，检查失败时不打扰；Steam创意工坊渠道无需开启",
-                                        style = AppType.tiny.copy(color = colors.muted))
-                                }
-                                Switcher(storeEdition == true)
                             }
-                        }
+                        )
                     }
                     val time = remember(update.checkedAt) {
                         if (update.checkedAt > 0) DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
