@@ -186,7 +186,13 @@ class MainPlugin(
         try {
             closeHooks()
         } finally {
-            com.jethuit.spw.listenstats.data.PlaybackTracker.shutdown()
+            try {
+                com.jethuit.spw.listenstats.data.PlaybackTracker.shutdown()
+            } finally {
+                com.jethuit.spw.listenstats.data.LiveStore.close()
+                com.jethuit.spw.listenstats.data.HostDatabase.close()
+                com.jethuit.spw.listenstats.data.SqliteDriver.close()
+            }
             javax.swing.SwingUtilities.invokeLater {
                 com.jethuit.spw.listenstats.ui.StatsHostState.close()
             }

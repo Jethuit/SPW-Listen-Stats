@@ -50,7 +50,7 @@ fun main() = runBlocking {
     val item = Any()
     val owned = QueueCoroutineProbe(arrayOf(item))
     val unrelated = QueueCoroutineProbe(arrayOf(Any()))
-    QueueNotificationHooks.track(item)
+    checkNotNull(QueueNotificationHooks.track(item))
     val first = QueueHookCall(coroutine, owned, COROUTINE_SUSPENDED)
     hooks.getValue("invokeSuspend").before(first)
     check(successSkipped())
@@ -78,9 +78,10 @@ fun main() = runBlocking {
 
     registration.close()
     check(closed == listOf("success", "invokeSuspend"))
-    check(runCatching { QueueNotificationHooks.track(Any()) }.isFailure)
+    // Inactive hooks no longer block insertion; the caller keeps the host's native notification instead.
+    check(QueueNotificationHooks.track(Any()) == null)
     check(!successSkipped())
-    println("PASS disable releases both hooks and stops tracking new requests")
+    println("PASS disable releases both hooks and stops tracking new requests without throwing")
 
     val rollback = mutableListOf<String>()
     val failure = runCatching {
@@ -90,6 +91,6 @@ fun main() = runBlocking {
         }
     }.exceptionOrNull()
     check(failure != null && rollback == listOf("invokeSuspend"))
-    check(runCatching { QueueNotificationHooks.track(Any()) }.isFailure)
+    check(QueueNotificationHooks.track(Any()) == null)
     println("PASS partial registration rolls back; no real notifications or playback were invoked")
 }

@@ -42,16 +42,17 @@ object DataFiles {
         UUID.fromString(text).toString().takeIf { it.equals(text, ignoreCase = true) }
     }.getOrNull()
 
-    private fun recoverLocalSource(directory: Path): String? = runCatching {
-        // Read only this installation's live store, never infer identity from foreign imports.
-        val root = Json.parseToJsonElement(Files.readString(directory.resolve("live-sessions.json"))).jsonObject
-        root["sourceId"]?.jsonPrimitive?.contentOrNull?.let { validId(it) } ?: root["sessions"]?.jsonArray
-            ?.mapNotNull { item ->
-                item.jsonObject["hostId"]?.jsonPrimitive?.contentOrNull
-                    ?.takeIf { it.startsWith("host:") }?.removePrefix("host:")
-                    ?.substringBefore(':')?.let { validId(it) }
-            }?.distinct()?.singleOrNull()
-    }.getOrNull()
+    private fun recoverLocalSource(directory: Path): String? =
+        LocalStatsDb.recoverLocalSource(directory) ?: runCatching {
+            // Read only this installation's legacy live store, never infer identity from foreign imports.
+            val root = Json.parseToJsonElement(Files.readString(directory.resolve("live-sessions.json"))).jsonObject
+            root["sourceId"]?.jsonPrimitive?.contentOrNull?.let { validId(it) } ?: root["sessions"]?.jsonArray
+                ?.mapNotNull { item ->
+                    item.jsonObject["hostId"]?.jsonPrimitive?.contentOrNull
+                        ?.takeIf { it.startsWith("host:") }?.removePrefix("host:")
+                        ?.substringBefore(':')?.let { validId(it) }
+                }?.distinct()?.singleOrNull()
+        }.getOrNull()
 
     fun writeAtomic(target: Path, text: String) {
         Files.createDirectories(target.toAbsolutePath().parent)

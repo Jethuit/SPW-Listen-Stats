@@ -149,9 +149,13 @@ fun main(args: Array<String>) {
         val checkpoint = checkNotNull(BackupService.undoRevision())
         BackupService.undoImport(checkpoint)
         check(ids() == setOf("a", "live:local"))
-        check(BackupService.undoRevision() == null && runCatching { BackupService.undoImport(checkpoint) }.isFailure)
+        check(runCatching { BackupService.undoImport(checkpoint) }.isFailure)
+        val firstCheckpoint = checkNotNull(BackupService.undoRevision())
+        BackupService.undoImport(firstCheckpoint)
+        check(ids() == setOf("live:local"))
+        check(BackupService.undoRevision() == null && runCatching { BackupService.undoImport(firstCheckpoint) }.isFailure)
     }
-    test("v2 roundtrip, same-day additions, duplicate import, and cumulative imports") {
+    test("v2/v3 roundtrip, same-day additions, duplicate import, and cumulative imports") {
         isolate(root, "backup")
         val a = BackupBundle(listOf(event("a", 0)))
         val b = BackupBundle(listOf(event("b", 60_000)))
@@ -161,13 +165,13 @@ fun main(args: Array<String>) {
         val data = BackupService.mergeWithLive(StatsData.empty())
         check(data.events.size == 2 && data.dailyMillis.values.sum() == 12_000L)
         check(data.playCount("track") == 2)
-        val exported = root.resolve("roundtrip.json")
+        val exported = root.resolve("roundtrip.spwstats.gz")
         BackupService.exportFile(exported, data)
         check(BackupCodec.read(exported).events.size == 2)
-        val previous = Files.readString(DataFiles.directory().resolve("imported.json"))
+        val previousEvents = BackupService.mergeWithLive(StatsData.empty()).events
         Files.writeString(bFile, Files.readString(bFile).replace("\"durationMs\":10000", "\"durationMs\":20000"))
         check(runCatching { BackupService.importFile(bFile) }.isFailure)
-        check(Files.readString(DataFiles.directory().resolve("imported.json")) == previous)
+        check(BackupService.mergeWithLive(StatsData.empty()).events == previousEvents)
     }
     test("alias union is transitive; longer snapshot wins") {
         val events = listOf(event("a", 0), event("b", 0), event("c", 0, 7_000).copy(aliases = setOf("a", "b")))

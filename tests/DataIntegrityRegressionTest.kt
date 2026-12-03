@@ -160,9 +160,11 @@ fun main(args: Array<String>) {
         val old = DataFiles.sourceId()
         LiveStore.upsert(piece("known", START, 150_000))
         val before = LiveStore.merge(host(150_000))
-        val file = DataFiles.directory().resolve("live-sessions.json")
-        val json = Json.parseToJsonElement(Files.readString(file)).jsonObject
-        Files.writeString(file, JsonObject(json.filterKeys { it != "sourceId" }).toString())
+        LiveStore.close()
+        val dbPath = DataFiles.directory().resolve("listen-stats.db")
+        java.sql.DriverManager.getConnection("jdbc:sqlite:${dbPath.toAbsolutePath()}").use { connection ->
+            connection.createStatement().use { it.executeUpdate("DELETE FROM meta WHERE key = 'source_id'") }
+        }
         Files.deleteIfExists(DataFiles.directory().resolve("source-id.backup.txt"))
         Files.writeString(DataFiles.directory().resolve("source-id.txt"), "broken")
         LiveStore.load()

@@ -146,6 +146,26 @@ fun main(args: Array<String>) = runBlocking {
             check(!controller.getField("engineReady").getBoolean(null))
         }
     }
+    test("inactive silent notification hook still queues and logs the native-notice fallback once") {
+        fakeHost().use { loader ->
+            val controller = loader.loadClass("com.xuncorp.voxzen.service.PlaybackController")
+            // No QueueNotificationHooks session is registered in this process: the default tracker is inactive.
+            val targets = SongPlaybackTargets(loader)
+            val console = java.io.ByteArrayOutputStream()
+            val originalOut = System.out
+            System.setOut(java.io.PrintStream(console, true, Charsets.UTF_8))
+            try {
+                repeat(2) { SwingUtilities.invokeAndWait { targets.prepareQueueNext(song).invoke() } }
+            } finally {
+                System.setOut(originalOut)
+            }
+            check(controller.getField("calls").get(null) == listOf("addToPlayNext", "addToPlayNext"))
+            check(controller.getField("queuePosition").get(null) == "AfterLastAdded")
+            check((controller.getField("queued").get(null) as List<*>).size == 2)
+            val notes = console.toString(Charsets.UTF_8).lines().count { "Silent queue notification inactive" in it }
+            check(notes == 1) { "Expected one fallback note per enable session, got $notes" }
+        }
+    }
     test("queue failure never falls back to play or retries") {
         fakeHost().use { loader ->
             val controller = loader.loadClass("com.xuncorp.voxzen.service.PlaybackController")

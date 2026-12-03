@@ -137,6 +137,7 @@ object ListeningEvents {
         val tracks = linkedMapOf<String, TrackMeta>()
         val metadata = linkedMapOf<String, TrackMeta>()
         val counts = linkedMapOf<String, Int>()
+        val durations = linkedMapOf<String, Long>()
         val localLibrary = DataFiles.sourceId()
         fun localTrackId(event: ListeningEvent) =
             if (event.libraryId == localLibrary) event.track.id else "${event.libraryId}:${event.track.id}"
@@ -159,12 +160,17 @@ object ListeningEvents {
         PerformanceProbe.measure("ListeningEvents.aggregateTimeSplit") { for (event in events) {
             val trackId = if (event.libraryId == localLibrary) event.track.id else "${event.libraryId}:${event.track.id}"
             event.spans.forEach { TimeSplitter.split(it.startMs, it.durationMs, zone, daily, hourly) }
-            if (event.track.durationMs > 0 && event.durationMs >= event.track.durationMs / 2.0) {
+            val eventDuration = event.durationMs
+            if (eventDuration > 0L) {
+                durations[trackId] = (durations[trackId] ?: 0L) + eventDuration
+            }
+            if (event.track.durationMs > 0 && eventDuration >= event.track.durationMs / 2.0) {
                 counts[trackId] = (counts[trackId] ?: 0) + 1
             }
         } }
         return base.copy(listens = if (base.statisticsStart == 0L) base.listens else emptyList(),
             events = events, dailyMillis = daily, hourlyMillis = hourly,
-            tracks = tracks, playCounts = counts, loadedAt = System.currentTimeMillis())
+            tracks = tracks, playCounts = counts, loadedAt = System.currentTimeMillis(),
+            trackDurations = durations)
     }
 }

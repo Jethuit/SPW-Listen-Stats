@@ -100,7 +100,7 @@ py -3.12 tools/build_plugin.py --spw-dir "E:\SteamLibrary\steamapps\common\Salt 
 
 ### 数据目录与诊断
 
-数据通常位于 `%APPDATA%\Salt Player for Windows\workshop\data\com.jethuit.spw.listenstats\`；有宿主插件路径时按该安装的数据根目录解析。实时文件为 `live-sessions.json`，导入数据为 `imported.json`，来源身份为 `source-id.txt` 及冗余副本。配置页“写入诊断日志”将状态写入该目录的 `status.log`，成功提示包含实际路径；数据目录不可用时日志可回退系统临时目录。
+数据通常位于 `%APPDATA%\Salt Player for Windows\workshop\data\com.jethuit.spw.listenstats\`；有宿主插件路径时按该安装的数据根目录解析。实时会话与导入批次统一存储在 SQLite WAL 数据库 `listen-stats.db` 中；旧版 `live-sessions.json` 与 `imported.json` 在首次启动时自动无损迁移并原地保留为只读备份。默认导出备份为流式压缩 v3 格式（`.spwstats.gz`，无 10 万条／32MB 限制），导入兼容 v1／v2／v3；来源身份为 `source-id.txt`、冗余副本及数据库 `meta`。配置页“写入诊断日志”将状态写入该目录的 `status.log`，成功提示包含实际路径；数据目录不可用时日志可回退系统临时目录。
 
 宿主自附加 Agent 在部分非 ASCII 路径下的安装失败尚未解决；该问题不能通过插件 Manifest 的 UTF-8 折行修复来解释。
 

@@ -141,13 +141,16 @@ fun main(args: Array<String>) {
     }
     LiveStore.load()
     check(LiveStore.snapshot().single { it.id == concurrent.id }.title == "final")
-    // Make the save target a directory to force a real atomic-write failure on synthetic data.
-    val target = com.jethuit.spw.listenstats.data.DataFiles.directory().resolve("live-sessions.json")
+    // Make the SQLite target a directory to force a real storage write failure on synthetic data.
+    val target = com.jethuit.spw.listenstats.data.DataFiles.directory().resolve("listen-stats.db")
     val session = com.jethuit.spw.listenstats.data.StatsSnapshotSession(read = StatsStore::load,
         preferences = { com.jethuit.spw.listenstats.DisplayPreferences() })
     kotlinx.coroutines.runBlocking {
         session.load()
-        Files.delete(target)
+        LiveStore.close()
+        Files.deleteIfExists(target)
+        Files.deleteIfExists(target.resolveSibling("listen-stats.db-wal"))
+        Files.deleteIfExists(target.resolveSibling("listen-stats.db-shm"))
         Files.createDirectory(target)
         LiveStore.upsert(concurrent.copy(id = "not-yet-saved"))
         LiveStore.save()

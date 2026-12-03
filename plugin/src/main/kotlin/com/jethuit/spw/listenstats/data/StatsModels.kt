@@ -37,7 +37,8 @@ data class StatsData(
     val storageWarning: String? = null,
     val importedRevision: Long? = null,
     val missingHostTrackIds: Set<String> = emptySet(),
-    val statisticsStart: Long = 0
+    val statisticsStart: Long = 0,
+    internal val trackDurations: Map<String, Long> = emptyMap()
 ) {
     // Each published instance, including copies with a warning or error, has its own UI cache key.
     internal val snapshotIdentity = Any()
@@ -64,6 +65,7 @@ data class StatsData(
     }
 
     fun listeningMillisByTrack(): Map<String, Long> {
+        if (trackDurations.isNotEmpty()) return trackDurations
         if (events.isNotEmpty()) {
             val sourceId = DataFiles.sourceId()
             return events.groupingBy { event ->

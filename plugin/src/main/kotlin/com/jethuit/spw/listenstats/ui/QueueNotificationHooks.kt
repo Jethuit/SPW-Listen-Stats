@@ -19,7 +19,10 @@ import net.bytebuddy.jar.asm.MethodVisitor
 import net.bytebuddy.jar.asm.Opcodes
 import net.bytebuddy.jar.asm.Type
 
-/** Suppress only the success call made by native queue coroutines carrying our exact item. */
+/**
+ * Suppress only the success call made by native queue coroutines carrying our exact item.
+ * Optional: when inactive, queue insertion still runs and the host shows its own success notification.
+ */
 internal object QueueNotificationHooks {
     class Targets(val coroutine: Method, val items: Field, val success: Method)
     private class ItemRef(item: Any, queue: ReferenceQueue<Any>? = null) : WeakReference<Any>(item, queue) {
@@ -38,9 +41,12 @@ internal object QueueNotificationHooks {
     @Volatile private var current: Session? = null
     private val executing = ThreadLocal<Session?>()
 
-    fun track(item: Any): AutoCloseable {
-        val session = current?.takeIf { it.enabled }
-            ?: throw SongPlaybackUnavailable("队列静默接入不可用，请重新启用插件或更新插件")
+    /**
+     * Mark [item] so its native queue coroutine skips the success notification.
+     * Returns null when the hooks are not active; the caller then keeps the host's native notification.
+     */
+    fun track(item: Any): AutoCloseable? {
+        val session = current?.takeIf { it.enabled } ?: return null
         session.clean()
         val key = ItemRef(item, session.expired)
         session.items[key] = true

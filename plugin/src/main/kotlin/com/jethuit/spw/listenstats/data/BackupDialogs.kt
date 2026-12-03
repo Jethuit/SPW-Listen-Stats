@@ -53,8 +53,16 @@ internal object BackupDialogs {
             val chooser = object : JFileChooser() { fun window() = createDialog(null) }
             chooser.dialogTitle = title
             chooser.dialogType = if (export) JFileChooser.SAVE_DIALOG else JFileChooser.OPEN_DIALOG
-            chooser.fileFilter = FileNameExtensionFilter("JSON 备份 (*.json)", "json")
-            if (export) chooser.selectedFile = java.io.File("spw-listen-stats-${LocalDate.now()}.json")
+            if (export) {
+                val compressed = FileNameExtensionFilter("听歌统计压缩备份 (*.spwstats.gz)", "gz")
+                val plain = FileNameExtensionFilter("JSON 备份 (*.json)", "json")
+                chooser.addChoosableFileFilter(compressed)
+                chooser.addChoosableFileFilter(plain)
+                chooser.fileFilter = compressed
+                chooser.selectedFile = java.io.File("spw-listen-stats-${LocalDate.now()}${BackupCodec.DEFAULT_EXTENSION}")
+            } else {
+                chooser.fileFilter = FileNameExtensionFilter("听歌统计备份 (*.spwstats.gz, *.json)", "gz", "json")
+            }
             val dialog = chooser.window()
             var selected: Path? = null
             chooser.addActionListener {

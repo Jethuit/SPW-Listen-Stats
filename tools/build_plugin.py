@@ -28,7 +28,7 @@ TOOLS = BUILD / 'tools'
 PLUGIN_SRC = ROOT / 'plugin' / 'src' / 'main' / 'kotlin'
 RESOURCES = ROOT / 'plugin' / 'src' / 'main' / 'resources'
 PLUGIN_ID = 'com.jethuit.spw.listenstats'
-PLUGIN_VERSION = '0.5.5-dev.10'
+PLUGIN_VERSION = '0.5.5-dev.11'
 PLUGIN_NAME = '听歌统计'
 PACKAGE_FILENAME = f'SPW-Stats-v{PLUGIN_VERSION}.spmod'
 PLUGIN_CLASS = 'com.jethuit.spw.listenstats.MainPlugin'
@@ -205,13 +205,13 @@ def lib_jars() -> list[Path]:
     return result
 
 
-def package_libraries() -> list[Path]:
+def package_libraries(jdk: Path | None = None) -> list[Path]:
     libraries = lib_jars()
     salt_ui = next(path for path in libraries if path.name.startswith('salt-ui-desktop-'))
     destination = BUILD / 'patched-libs'
     destination.mkdir(parents=True, exist_ok=True)
     patched = destination / salt_ui.name
-    java = find_jdk() / 'bin/java.exe'
+    java = (jdk or find_jdk()) / 'bin/java.exe'
     compiler = find_kotlinc().parent.parent / 'lib'
     with tempfile.TemporaryDirectory(dir=destination) as scratch:
         staged = Path(scratch) / salt_ui.name
@@ -237,16 +237,18 @@ def install_tree(classes: Path, libraries: list[Path]) -> Path:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument('--spw-dir', type=Path, default=DEFAULT_SPW_DIR)
+    parser.add_argument('--jdk', type=Path, default=None,
+                        help='override JDK directory used to run RestoreComposeIndex, kotlinc and PatchSaltUiScroll')
     parser.add_argument('--install-root', type=Path, default=None,
                         help='copy the unpacked plugin into this PF4J plugins directory')
     args = parser.parse_args()
 
-    jdk = find_jdk()
+    jdk = args.jdk if args.jdk is not None else find_jdk()
     kotlinc = find_kotlinc()
     host_jar = ensure_host_jar(args.spw_dir)
     classes = BUILD / 'plugin-classes'
     compile_kotlin(jdk, kotlinc, host_jar, classes)
-    libraries = package_libraries()
+    libraries = package_libraries(jdk)
     package_path = package(classes, libraries)
     install = install_tree(classes, libraries)
     if args.install_root:

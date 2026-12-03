@@ -3,7 +3,9 @@ package com.jethuit.spw.listenstats.data
 import com.jethuit.spw.listenstats.PluginLog
 import org.sqlite.SQLiteConfig
 import org.sqlite.SQLiteJDBCLoader
+import java.io.IOException
 import java.net.JarURLConnection
+import java.nio.file.Files
 import java.nio.file.Path
 import java.sql.Connection
 import java.sql.DriverManager
@@ -12,24 +14,43 @@ import java.sql.DriverManager
 internal object SqliteDriver {
     private var driverClass: Class<*>? = null
 
+    private fun ensureInitialized() {
+        if (driverClass != null) return
+        driverClass = Class.forName("org.sqlite.JDBC")
+        try {
+            SQLiteJDBCLoader.getVersion()
+            releaseVersionResource()
+        } catch (failure: Throwable) {
+            close()
+            throw failure
+        }
+    }
+
     @Synchronized
     fun openReadOnly(path: Path): Connection {
-        if (driverClass == null) {
-            driverClass = Class.forName("org.sqlite.JDBC")
-            try {
-                SQLiteJDBCLoader.getVersion()
-                releaseVersionResource()
-            } catch (failure: Throwable) {
-                close()
-                throw failure
-            }
-        }
+        ensureInitialized()
         val config = SQLiteConfig()
         config.setReadOnly(true)
         config.setBusyTimeout(4_000)
         // Direct creation also works after stop/re-enable: JDBC's static initializer
         // registers its driver only once, while stop removes that global reference.
         return config.createConnection("jdbc:sqlite:${path.toAbsolutePath()}")
+    }
+
+    @Synchronized
+    fun openReadWrite(path: Path): Connection {
+        ensureInitialized()
+        val absolute = path.toAbsolutePath().normalize()
+        if (Files.isDirectory(absolute)) {
+            throw IOException("SQLite 数据库路径是目录：$absolute")
+        }
+        absolute.parent?.let { Files.createDirectories(it) }
+        val config = SQLiteConfig()
+        config.setBusyTimeout(4_000)
+        config.setJournalMode(SQLiteConfig.JournalMode.WAL)
+        config.setSynchronous(SQLiteConfig.SynchronousMode.NORMAL)
+        config.enforceForeignKeys(true)
+        return config.createConnection("jdbc:sqlite:$absolute")
     }
 
     private fun releaseVersionResource() {

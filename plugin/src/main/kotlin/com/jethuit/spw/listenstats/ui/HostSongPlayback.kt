@@ -1,5 +1,6 @@
 package com.jethuit.spw.listenstats.ui
 
+import com.jethuit.spw.listenstats.PluginLog
 import com.xuncorp.spw.workshop.api.PlaybackExtensionPoint.MediaItem
 import com.xuncorp.spw.workshop.api.PluginPermission
 import com.xuncorp.spw.workshop.api.WorkshopApi
@@ -7,6 +8,7 @@ import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Modifier
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.coroutines.coroutineContext
@@ -141,7 +143,10 @@ internal class SongPlaybackTargets(private val loader: ClassLoader) {
         submit
     }
 
-    private val enqueueSong: (MediaItem, (Any) -> AutoCloseable) -> Unit by lazy {
+    // One note per enable session (this object belongs to one HostUiBridge), not one per click.
+    private val nativeQueueNoticeLogged = AtomicBoolean(false)
+
+    private val enqueueSong: (MediaItem, (Any) -> AutoCloseable?) -> Unit by lazy {
         val add = prepared.controllerType.methods.singleOrNull { method ->
             val types = method.parameterTypes
             method.name == "addToPlayNext" && !Modifier.isStatic(method.modifiers) &&
@@ -151,14 +156,18 @@ internal class SongPlaybackTargets(private val loader: ClassLoader) {
         val position = add.parameterTypes[0].enumConstants.singleOrNull {
             (it as? Enum<*>)?.name == "AfterLastAdded"
         } ?: throw SongPlaybackUnavailable("当前播放器不支持按顺序插播，无法添加歌曲")
-        val submit: (MediaItem, (Any) -> AutoCloseable) -> Unit = { song, track ->
+        val submit: (MediaItem, (Any) -> AutoCloseable?) -> Unit = { song, track ->
             var tracked: AutoCloseable? = null
             try {
                 val items = java.lang.reflect.Array.newInstance(prepared.itemType, 1)
                 val item = prepared.item(song)
                 java.lang.reflect.Array.set(items, 0, item)
                 tracked = track(item)
-                // Native queue behavior is retained; only this item's success notification is scoped out.
+                if (tracked == null && nativeQueueNoticeLogged.compareAndSet(false, true)) {
+                    PluginLog.info("Silent queue notification inactive; insert-next continues with the host " +
+                        "native success notification for this enable session")
+                }
+                // Native queue behavior is retained; only a tracked item's success notification is scoped out.
                 add.invoke(prepared.controller(), position, items)
             } catch (failure: InvocationTargetException) {
                 tracked?.close()
@@ -182,7 +191,7 @@ internal class SongPlaybackTargets(private val loader: ClassLoader) {
         return { submit(song) }
     }
 
-    fun prepareQueueNext(song: MediaItem, track: (Any) -> AutoCloseable = QueueNotificationHooks::track): () -> Unit {
+    fun prepareQueueNext(song: MediaItem, track: (Any) -> AutoCloseable? = QueueNotificationHooks::track): () -> Unit {
         val submit = enqueueSong
         return { submit(song, track) }
     }
