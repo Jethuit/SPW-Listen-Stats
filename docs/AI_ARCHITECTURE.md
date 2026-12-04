@@ -282,7 +282,7 @@ Issue #7 已授权引入 `HostTargetCache`：仅保存方法、字段及调用�
 `DisplayPreferences` 的 `overviewLatinDurationUnits` 与 `detailLatinDurationUnits` 是独立的布尔配置，缺失／类型错误均回退 false。由既有后台偏好读取、快照交接与刷新路径更新，OverviewPage 将前者传给累计／小结、YearHeatmap、TrendChart；后者传给 ListeningDetailsExpansion，StatsWindow 同时将后者传给 RankingPage。`util/Format.kt` 的纯格式函数接收显式单位参数，默认保留中文；只替换 h/m/s 单位，不改变分钟舍入或完整秒截断。图表和热力图 tooltip 的 remember 键包含单位选择，避免显示旧格式；该设置不进入曲线几何／静态像素缓存的键，不重建排行索引。相关轻量检查见时长格式与配置读取回归。
 
 - `Theme.kt` / `Components.kt` / `Shapes.kt` / `StatsText.kt`：颜色、字体、卡片、菜单和控件；
-- `HostSaltGlass.kt`：通过 `MethodHandles` 反射桥接 SPW 1.20+ SaltUI `PopupBackdrop` 与 `PopupMenuMaterial.Glass`（在 SPW 1.19 或独立窗口层下自动回退 `Surface`）；
+- `HostSaltGlass.kt`：通过 `MethodHandles` 反射桥接 SPW 1.20+ SaltUI `PopupBackdrop` ，根据样式工厂签名选择 `PopupMenuMaterial.Glass` 或 `GlassEffect.Regular`（在 SPW 1.19 或独立窗口层下自动回退 `Surface`）；
 - `AboutDialog.kt` / `DateRangeDialog.kt`：基于 Compose `Dialog` 的关于与自定义日期范围弹窗（内部将 `LocalStatsGlassSource` 置空）；
 - `PageMotion.kt`：内部页面和主体切换动画；
 - `StatsOverlay.kt` / `StatsPlaceholder.kt`：覆盖层、错误和空状态；
