@@ -216,13 +216,16 @@ fun main(args: Array<String>) {
         }
         WorkshopApi.instance = Proxy.newProxyInstance(WorkshopApi::class.java.classLoader,
             arrayOf(WorkshopApi::class.java)) { _, method, _ -> if (method.name == "getPlayback") playback else null } as WorkshopApi
-        PlaybackTracker.initialize(); PlaybackTracker.onIsPlayingChanged(true); PlaybackTracker.onPositionUpdated(0)
+        val previous = PlaybackTrackerSession()
+        previous.initialize(); previous.onIsPlayingChanged(true); previous.onPositionUpdated(0)
         check(entered.await(3, TimeUnit.SECONDS))
-        PlaybackTracker.shutdown(); PlaybackTracker.initialize()
+        previous.close()
+        val replacement = PlaybackTrackerSession()
+        replacement.initialize()
         release.countDown(); check(finished.await(3, TimeUnit.SECONDS))
-        PlaybackTracker.shutdown()
+        replacement.close()
         check(LiveStore.snapshot().isEmpty())
-        PlaybackTracker.onPositionUpdated(1_000) // no rejected-executor exception after stop
+        previous.onPositionUpdated(1_000) // no rejected-executor exception after stop
     }
     test("restart resumes an unfinished session instead of double-counting") {
         isolate(root, "resume")

@@ -76,7 +76,7 @@
           "key": "pageAnimations",
           "type": "switch",
           "title": "页面动画",
-          "summary": "控制统计页进出、页内切换、菜单、搜索及明细动画。默认开启；关闭时也会关闭热力图展开动画。重新打开统计页或下次自动刷新时生效。",
+          "summary": "控制统计页进出、页内切换、搜索及明细动画。默认开启；关闭时也会关闭热力图展开动画。重新打开统计页或下次自动刷新时生效。",
           "default_value": true
         },
         {
@@ -105,6 +105,13 @@
           "summary": "取消统计起点，重新计入重置前后仍保留的收听记录。",
           "arrow_type": "none",
           "on_click": "com.jethuit.spw.listenstats.MainPlugin.restoreStatistics"
+        },
+        {
+          "type": "button",
+          "title": "撤销上次导入",
+          "summary": "恢复到上次导入备份前的统计，保留本机新听的记录。",
+          "arrow_type": "none",
+          "on_click": "com.jethuit.spw.listenstats.MainPlugin.undoLastImport"
         }
       ]
     },

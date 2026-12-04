@@ -12,6 +12,7 @@ public final class PackagedPageLauncher {
         Path fixtures = Path.of(args[1]);
         String hostVersion = args[2];
         boolean expectIncompatible = Boolean.parseBoolean(args[3]);
+        String hostArchive = args[4];
         ClassLoader host = PackagedPageLauncher.class.getClassLoader();
         var descriptor = new DefaultPluginDescriptor("com.jethuit.spw.listenstats", "Test", "", "1.0.0", "", "*", "");
         var manager = new DefaultPluginManager(unpacked.resolve("isolated-plugin-root"));
@@ -35,7 +36,7 @@ public final class PackagedPageLauncher {
                 return;
             }
             plugin.loadClass("PackagedPageRegressionTestKt").getMethod("main", String[].class)
-                .invoke(null, (Object) new String[0]);
+                .invoke(null, (Object) new String[] {hostArchive, hostVersion, unpacked.toString()});
         }
     }
 }

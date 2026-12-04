@@ -23,6 +23,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import com.jethuit.spw.listenstats.ui.StatsText as Text
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -44,9 +45,7 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.unit.dp
 import com.jethuit.spw.listenstats.DisplayPreferences
 import com.jethuit.spw.listenstats.PageOptions
-import com.jethuit.spw.listenstats.Prefs
-import com.jethuit.spw.listenstats.data.OverviewSelection
-import com.jethuit.spw.listenstats.data.RangePreset
+import com.jethuit.spw.listenstats.PluginSession
 import com.jethuit.spw.listenstats.data.StatsCalculations
 import com.jethuit.spw.listenstats.data.StatsSnapshots
 import com.jethuit.spw.listenstats.data.StatsSnapshotSession
@@ -70,54 +69,35 @@ fun ListenStatsApp() {
     val scrollState = rememberScrollState(0)
     val scope = rememberCoroutineScope()
     val scrollTop: () -> Unit = { scope.launch { scrollState.scrollTo(0) } }
-    var entering by remember { mutableStateOf(true) }
-    var reloadTick by remember { mutableStateOf(0) }
+    val entering = StatsHostState.entering
     val exiting = StatsHostState.closing
     val snapshots = remember { StatsSnapshots.current ?: StatsSnapshotSession() }
     val initial = remember { snapshots.latest }
     val initialDay = remember { initial?.today ?: LocalDate.now() }
-    val options = remember { initial?.options ?: PageOptions() }
-    var page by remember {
-        mutableStateOf(
-            if (System.getProperty("spw.listenstats.startpage") == "ranking") {
-                StatsPage.Ranking
-            } else {
-                StatsPage.Overview
-            }
-        )
+    val sessionViewModel = remember { PluginSession.current?.statsViewModel }
+    val viewModel = remember(sessionViewModel) {
+        val firstPage = if (System.getProperty("spw.listenstats.startpage") == "ranking") {
+            StatsPage.Ranking
+        } else StatsPage.Overview
+        (sessionViewModel ?: StatsViewModel(scope)).also { it.openPage(initial?.options ?: PageOptions(), initialDay, firstPage) }
     }
-    var chartType by remember { mutableStateOf(options.chartType) }
-    var userGranularity by remember { mutableStateOf(options.granularity) }
-    var rangePreset by remember { mutableStateOf(options.range) }
-    var selectedDate by remember { mutableStateOf(options.selectedDate) }
-    var heatmapYear by remember { mutableStateOf(initialDay.year) }
-    var heatmapRolling by remember { mutableStateOf(false) }
-    var heatmapWeekly by remember { mutableStateOf(false) }
-    var customStart by remember { mutableStateOf(options.customStart) }
-    var customEnd by remember { mutableStateOf(options.customEnd) }
-    var query by remember { mutableStateOf("") }
-    var rankPage by remember { mutableStateOf(1) }
-    var rankingMode by remember { mutableStateOf(options.rankingMode) }
-    var rankingMetric by remember { mutableStateOf(options.rankingMetric) }
-    var bottomScrollRequest by remember { mutableStateOf(0) }
-    var dateDialogOpen by remember { mutableStateOf(false) }
-    var aboutDialogOpen by remember { mutableStateOf(false) }
-    val selection = OverviewSelection(heatmapYear, heatmapRolling, heatmapWeekly,
-        rangePreset, selectedDate, customStart, customEnd, userGranularity)
-    val prepared = rememberPageStatistics(snapshots, initial, selection, reloadTick, canApply = !entering && !exiting)
+    val state by viewModel.state.collectAsState()
+    val options = state.options
+    val page = state.page
+    val selection = state.selection
+    val prepared = rememberPageStatistics(snapshots, initial, selection, state.reloadTick, canApply = !entering && !exiting)
     val snapshot = prepared?.data
     val preparedOverview = prepared?.overview
     val displayPreferences = prepared?.preferences ?: DisplayPreferences()
     val today = prepared?.today ?: initialDay
     val closeTicket = StatsHostState.closeTicket
-    val requestExit: () -> Unit = {
-        if (aboutDialogOpen) aboutDialogOpen = false
-        else StatsHostState.requestClose()
-    }
     val focus = LocalFocusManager.current
-    DisposableEffect(Unit) {
-        val presenter = StatsHostState.attachPresenter()
-        onDispose { presenter.close() }
+    DisposableEffect(viewModel) {
+        val presenter = StatsHostState.attachPresenter(viewModel::dismissDialog)
+        onDispose {
+            presenter.close()
+            if (sessionViewModel == null) viewModel.close() else viewModel.flushPreferences()
+        }
     }
     LaunchedEffect(Unit) { UiPerformanceProbe.mark("window_composed") }
     val entranceProbe = remember { if (UiPerformanceProbe.enabled) EntrancePerformanceProbe() else null }
@@ -128,17 +108,15 @@ fun ListenStatsApp() {
     }
     LaunchedEffect(exiting) {
         if (exiting) {
-            entering = true
-            dateDialogOpen = false
-            aboutDialogOpen = false
+            viewModel.dismissDialog()
             focus.clearFocus(force = true)
         }
     }
 
     SideEffect { StatsHostState.setAnimationsEnabled(displayPreferences.pageAnimations) }
-    LaunchedEffect(query, displayPreferences.rankingPageSize) { rankPage = 1 }
-    LaunchedEffect(bottomScrollRequest) {
-        if (bottomScrollRequest > 0) {
+    LaunchedEffect(displayPreferences.rankingPageSize) { viewModel.resetRankPage() }
+    LaunchedEffect(state.scrollBottomRequest) {
+        if (state.scrollBottomRequest > 0) {
             // Wait for the new page to be laid out, then keep the reader at the
             // bottom instead of leaving them at an arbitrary scroll offset.
             if (displayPreferences.pageAnimations) delay(StatsMotionDurationMillis.toLong())
@@ -158,39 +136,41 @@ fun ListenStatsApp() {
             paragraph = inheritedText.paragraph.copy(fontFamily = font),
             largeTitle = inheritedText.largeTitle.copy(fontFamily = font)
         )) {
-        val ranking = rememberPageRanking(snapshot, rankingMode, rankingMetric, query,
+        val glassSource = rememberHostGlassSource()
+        val ranking = rememberPageRanking(snapshot, options.rankingMode, options.rankingMetric, state.query,
             mayPrepare = !exiting && (page == StatsPage.Ranking || !entering))
         val displayedRankingEntries = ranking.entries
         val rankCount = displayedRankingEntries.size
         val totalPages = rankingTotalPages(rankCount, displayPreferences.rankingPageSize)
-        val safePage = rankingSafePage(rankCount, rankPage, displayPreferences.rankingPageSize)
-        LaunchedEffect(totalPages) {
-            if (rankPage > totalPages) rankPage = totalPages
-        }
-        StatsPageEnter(exiting, exitMotion = StatsHostState.exitMotion,
+        val safePage = rankingSafePage(rankCount, state.rankPage, displayPreferences.rankingPageSize)
+        LaunchedEffect(totalPages) { viewModel.clampRankPage(totalPages) }
+        CompositionLocalProvider(LocalStatsGlassSource provides glassSource) {
+        StatsPageEnter(exiting, exitMotion = StatsHostState.exitMotion, transitionTicket = closeTicket,
             onEntered = {
-                entering = false
-                entranceProbe?.entered()
-                UiPerformanceProbe.mark("window_entered")
+                if (StatsHostState.finishEnter(closeTicket)) {
+                    entranceProbe?.entered()
+                    UiPerformanceProbe.mark("window_entered")
+                }
             }, onExited = {
             StatsHostState.finishClose(closeTicket)
         }) {
-        Surface(Modifier.fillMaxSize().then(entranceProbe?.modifier ?: Modifier), color = colors.pageBackground) {
-        StatsPageFrame(requestExit, actions = {
+        Surface(
+            Modifier.fillMaxSize().hostGlassSource(glassSource).then(entranceProbe?.modifier ?: Modifier),
+            color = colors.pageBackground
+        ) {
+        StatsPageFrame(StatsHostState::requestClose, actions = {
             Row(verticalAlignment = Alignment.CenterVertically) {
             if (snapshot != null && !snapshot.libraryAccessDenied) {
             StatisticsBackupMenu(snapshot) {
-                rankPage = 1
+                viewModel.imported()
                 scrollTop()
-                reloadTick++
             }
             }
             SettingsButton(onClick = {
-                dateDialogOpen = false
-                aboutDialogOpen = false
+                viewModel.dismissDialog()
                 StatsNavigationHooks.openConfiguration()
             })
-            AboutButton(onClick = { dateDialogOpen = false; aboutDialogOpen = true })
+            AboutButton(onClick = { viewModel.showDialog(StatsPageDialog.About) })
             }
         }) { titlePadding ->
         BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -214,7 +194,7 @@ fun ListenStatsApp() {
                             PageNav(page) { newPage ->
                                     if (page != newPage) {
                                         UiPerformanceProbe.mark("page_switch", "from=$page to=$newPage")
-                                    page = newPage
+                                    viewModel.selectPage(newPage)
                                     scrollTop()
                                 }
                             }
@@ -242,100 +222,27 @@ fun ListenStatsApp() {
                                     prepared = preparedOverview,
                                     today = today,
                                     selection = selection,
-                                    onYearSelected = { heatmapYear = it },
-                                    onHeatmapRollingSelected = { heatmapRolling = it },
-                                    onWeeklySelected = { weekly ->
-                                        if (heatmapWeekly != weekly) {
-                                            rangePreset = StatsCalculations.rangeAfterHeatmapModeChange(rangePreset, selectedDate)
-                                            selectedDate = null
-                                            heatmapWeekly = weekly
-                                            Prefs.putStringAsync("selectedDate", "")
-                                            Prefs.putStringAsync("range", rangePreset.storage)
-                                        }
-                                    },
-                                    chartType = chartType,
-                                    onDaySelected = { date ->
-                                        if (selectedDate == date && rangePreset == RangePreset.Selected) {
-                                            selectedDate = null
-                                            rangePreset = RangePreset.Today
-                                            Prefs.putStringAsync("range", rangePreset.storage)
-                                            Prefs.putStringAsync("selectedDate", "")
-                                        } else {
-                                            selectedDate = date
-                                            rangePreset = RangePreset.Selected
-                                            Prefs.putStringAsync("range", rangePreset.storage)
-                                            Prefs.putStringAsync("selectedDate", date.toString())
-                                        }
-                                    },
-                                    onWeekSelected = { start, end ->
-                                        if (rangePreset == RangePreset.Custom && selectedDate == start &&
-                                            customStart == start && customEnd == end
-                                        ) {
-                                            selectedDate = null
-                                            customStart = null
-                                            customEnd = null
-                                            rangePreset = RangePreset.Today
-                                            Prefs.putStringAsync("range", rangePreset.storage)
-                                            Prefs.putStringAsync("selectedDate", "")
-                                            Prefs.putStringAsync("customStart", "")
-                                            Prefs.putStringAsync("customEnd", "")
-                                        } else {
-                                            selectedDate = start
-                                            customStart = start
-                                            customEnd = end
-                                            rangePreset = RangePreset.Custom
-                                            Prefs.putStringAsync("range", rangePreset.storage)
-                                            Prefs.putStringAsync("selectedDate", start.toString())
-                                            Prefs.putStringAsync("customStart", start.toString())
-                                            Prefs.putStringAsync("customEnd", end.toString())
-                                        }
-                                    },
-                                    onRangePreset = { preset ->
-                                        if (preset == RangePreset.Selected && selectedDate == null) {
-                                            selectedDate = today
-                                        }
-                                        rangePreset = preset
-                                        if (preset != RangePreset.Selected) {
-                                            selectedDate = null
-                                            Prefs.putStringAsync("selectedDate", "")
-                                        }
-                                        Prefs.putStringAsync("range", preset.storage)
-                                        selectedDate?.let { Prefs.putStringAsync("selectedDate", it.toString()) }
-                                    },
-                                    onCustomRange = {
-                                        dateDialogOpen = true
-                                    },
-                                    onChartType = {
-                                        chartType = it
-                                        Prefs.putStringAsync("chartType", it.storage)
-                                    },
-                                    onGranularity = {
-                                        userGranularity = it
-                                        Prefs.putStringAsync("granularity", it.storage)
-                                    },
+                                    onYearSelected = viewModel::selectYear,
+                                    onHeatmapRollingSelected = viewModel::selectRolling,
+                                    onWeeklySelected = viewModel::selectWeekly,
+                                    chartType = options.chartType,
+                                    onDaySelected = viewModel::selectDay,
+                                    onWeekSelected = viewModel::selectWeek,
+                                    onRangePreset = { viewModel.selectRange(it, today) },
+                                    onCustomRange = { viewModel.showDialog(StatsPageDialog.DateRange) },
+                                    onChartType = viewModel::selectChart,
+                                    onGranularity = viewModel::selectGranularity,
                                     scrollState = scrollState,
                                     displayPreferences = displayPreferences
                                 )
                                 StatsPage.Ranking -> RankingPage(
                                     entries = displayedRankingEntries,
-                                    mode = rankingMode,
-                                    onModeChange = {
-                                        if (rankingMode != it) {
-                                            rankingMode = it
-                                            rankPage = 1
-                                            Prefs.putStringAsync("rankingMode", it.storage)
-                                        }
-                                    },
-                                    metric = rankingMetric,
-                                    onMetricChange = {
-                                        if (rankingMetric != it) {
-                                            rankingMetric = it
-                                            rankPage = 1
-                                            Prefs.putStringAsync("rankingMetric", it.storage)
-                                        }
-                                    },
-                                    query = query,
-                                    onQueryChange = { query = it },
+                                    mode = options.rankingMode,
+                                    onModeChange = viewModel::selectRankingMode,
+                                    metric = options.rankingMetric,
+                                    onMetricChange = viewModel::selectRankingMetric,
+                                    query = state.query,
+                                    onQueryChange = viewModel::search,
                                     page = safePage,
                                     pageSize = displayPreferences.rankingPageSize,
                                     loading = !ranking.ready && ranking.entries.isEmpty(),
@@ -343,8 +250,7 @@ fun ListenStatsApp() {
                                     onPageChange = {
                                         val wasAtBottom = scrollState.maxValue > 0 &&
                                             scrollState.value >= scrollState.maxValue - 2
-                                        rankPage = it
-                                        if (wasAtBottom) bottomScrollRequest++
+                                        viewModel.selectRankPage(it, wasAtBottom)
                                     }
                                 )
                             }
@@ -356,36 +262,27 @@ fun ListenStatsApp() {
         }
                 }
                 }
-                if (aboutDialogOpen && !exiting) {
-                    AboutDialog(onClose = { aboutDialogOpen = false })
+                if (state.dialog == StatsPageDialog.About && !exiting) {
+                    AboutDialog(onClose = { viewModel.dismissDialog() })
                 }
-                if (dateDialogOpen && snapshot != null && !exiting) {
+                if (state.dialog == StatsPageDialog.DateRange && snapshot != null && !exiting) {
                     val dateRange = StatsCalculations.range(
-                        rangePreset,
+                        options.range,
                         today,
-                        selectedDate,
-                        customStart,
-                        customEnd
+                        options.selectedDate,
+                        options.customStart,
+                        options.customEnd
                     )
                     DateRangeDialog(
                         initialStart = dateRange.start,
                         initialEnd = dateRange.endInclusive,
                         earliestYear = snapshot.dailyMillis.keys.minOfOrNull { it.year } ?: today.year,
-                        onCancel = { dateDialogOpen = false },
-                        onConfirm = { start, end ->
-                            customStart = start
-                            customEnd = end
-                            rangePreset = RangePreset.Custom
-                            selectedDate = null
-                            Prefs.putStringAsync("selectedDate", "")
-                            Prefs.putStringAsync("range", rangePreset.storage)
-                            Prefs.putStringAsync("customStart", start.toString())
-                            Prefs.putStringAsync("customEnd", end.toString())
-                            dateDialogOpen = false
-                        }
+                        onCancel = { viewModel.dismissDialog() },
+                        onConfirm = viewModel::confirmRange
                     )
                 }
             }
+        }
         }
     }
 

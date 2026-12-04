@@ -42,14 +42,15 @@ data class PageOptions(
 @OptIn(UnstableSpwWorkshopApi::class)
 object Prefs {
     private var saveFailureReported = false
-    private var helper: ConfigHelper? = null
+    @Volatile private var helper: ConfigHelper? = null
     private val writer = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
         Thread(task, "ListenStats-Preferences").apply { isDaemon = true }
     }
 
-    /** Preserve callback order without doing config IO or waiting for its lock on the UI thread. */
-    fun putStringAsync(key: String, value: String) {
-        writer.execute { putString(key, value) }
+    /** Queue the batch for the configuration instance active when the user made the edit. */
+    internal fun putStringsAsync(values: Map<String, String>) {
+        val config = helper
+        writer.execute { putStrings(config, values) }
     }
 
     @Synchronized
@@ -143,17 +144,21 @@ object Prefs {
     }
 
     @Synchronized
-    fun putString(key: String, value: String) {
+    fun putString(key: String, value: String) = putStrings(helper, mapOf(key to value))
+
+    @Synchronized
+    private fun putStrings(config: ConfigHelper?, values: Map<String, String>) {
         val saved = try {
-            val config = checkNotNull(helper) { "配置尚未就绪" }
+            checkNotNull(config) { "配置尚未就绪" }
             check(config.reload()) { "配置重新读取失败" }
-            config.set(key, value)
+            values.forEach { (key, value) -> config.set(key, value) }
             check(config.save()) { "宿主未保存配置" }
             true
         } catch (failure: Exception) {
-            PluginLog.error("saving preference $key failed", failure)
+            PluginLog.error("saving preferences ${values.keys.joinToString()} failed", failure)
             false
         }
+        if (helper !== config) return
         if (!saved && !saveFailureReported) {
             javax.swing.SwingUtilities.invokeLater {
                 runCatching { WorkshopApi.ui.toast("偏好设置保存失败，本次选择可能无法在下次打开时恢复",

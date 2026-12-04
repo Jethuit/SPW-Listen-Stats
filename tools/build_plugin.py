@@ -28,7 +28,7 @@ TOOLS = BUILD / 'tools'
 PLUGIN_SRC = ROOT / 'plugin' / 'src' / 'main' / 'kotlin'
 RESOURCES = ROOT / 'plugin' / 'src' / 'main' / 'resources'
 PLUGIN_ID = 'com.jethuit.spw.listenstats'
-PLUGIN_VERSION = '0.5.5-dev.11'
+PLUGIN_VERSION = '0.5.5-dev.23'
 PLUGIN_NAME = '听歌统计'
 PACKAGE_FILENAME = f'SPW-Stats-v{PLUGIN_VERSION}.spmod'
 PLUGIN_CLASS = 'com.jethuit.spw.listenstats.MainPlugin'
@@ -77,14 +77,7 @@ def restore_compile_index(jdk: Path, kotlin_home: Path, host_jar: Path, index_ja
                     'RestoreComposeIndex', str(host_jar), str(index_jar)], check=True)
 
 
-def compile_kotlin(jdk: Path, kotlinc: Path, host_jar: Path, output: Path) -> None:
-    if output.exists():
-        shutil.rmtree(output)
-    output.mkdir(parents=True)
-    sources = sorted(str(p) for p in PLUGIN_SRC.rglob('*.kt'))
-    if not sources:
-        raise SystemExit('no Kotlin sources found')
-    kotlin_home = kotlinc.parent.parent
+def prepare_compile_indexes(jdk: Path, kotlin_home: Path, host_jar: Path) -> tuple[Path, Path]:
     index_jar = TOOLS / 'spw-compose-compile-index.jar'
     restore_compile_index(jdk, kotlin_home, host_jar, index_jar, BUILD / 'host-index-tools')
     baseline = TOOLS / 'spw-host-1.19.0.jar'
@@ -97,6 +90,18 @@ def compile_kotlin(jdk: Path, kotlinc: Path, host_jar: Path, output: Path) -> No
             if 'com/moriafly/salt/ui/SaltTheme.class' in archive.namelist():
                 raise SystemExit('Building against SPW 1.20 needs a local 1.19 baseline. '
                                  f'Use --spw-dir with a 1.19 installation or provide {baseline}.')
+    return host_jar, index_jar
+
+
+def compile_kotlin(jdk: Path, kotlinc: Path, host_jar: Path, output: Path) -> None:
+    if output.exists():
+        shutil.rmtree(output)
+    output.mkdir(parents=True)
+    sources = sorted(str(p) for p in PLUGIN_SRC.rglob('*.kt'))
+    if not sources:
+        raise SystemExit('no Kotlin sources found')
+    kotlin_home = kotlinc.parent.parent
+    host_jar, index_jar = prepare_compile_indexes(jdk, kotlin_home, host_jar)
     compose_plugin = kotlin_home / 'lib' / 'compose-compiler-plugin.jar'
     # Put the compiler's own stdlib first. The host jar also contains a Kotlin
     # stdlib, but compiling inline functions against it trips a compiler
@@ -126,6 +131,10 @@ def compile_kotlin(jdk: Path, kotlinc: Path, host_jar: Path, output: Path) -> No
         print(completed.stderr, file=sys.stderr)
     if completed.returncode != 0:
         raise SystemExit('kotlinc failed')
+    copy_resources(output)
+
+
+def copy_resources(output: Path) -> None:
     for resource in RESOURCES.rglob('*'):
         if resource.is_file():
             target = output / resource.relative_to(RESOURCES)
@@ -241,18 +250,38 @@ def main() -> None:
                         help='override JDK directory used to run RestoreComposeIndex, kotlinc and PatchSaltUiScroll')
     parser.add_argument('--install-root', type=Path, default=None,
                         help='copy the unpacked plugin into this PF4J plugins directory')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--prepare-gradle-host', action='store_true',
+                      help='prepare the host artifacts for Gradle without compiling Kotlin or packaging')
+    mode.add_argument('--precompiled-classes', type=Path,
+                      help='package Gradle-compiled classes and the regular plugin resources')
     args = parser.parse_args()
 
     jdk = args.jdk if args.jdk is not None else find_jdk()
-    kotlinc = find_kotlinc()
-    host_jar = ensure_host_jar(args.spw_dir)
+    if args.prepare_gradle_host:
+        prepare_compile_indexes(jdk, find_kotlinc().parent.parent, ensure_host_jar(args.spw_dir))
+        return
+    if args.precompiled_classes is not None:
+        main_class = args.precompiled_classes / (PLUGIN_CLASS.replace('.', '/') + '.class')
+        if not main_class.is_file():
+            raise SystemExit(f'Compiled plugin class missing: {main_class}')
+        with tempfile.TemporaryDirectory(dir=BUILD, prefix='gradle-package-') as scratch:
+            classes = Path(scratch) / 'classes'
+            shutil.copytree(args.precompiled_classes, classes)
+            copy_resources(classes)
+            finish_package(jdk, classes, args.install_root)
+        return
     classes = BUILD / 'plugin-classes'
-    compile_kotlin(jdk, kotlinc, host_jar, classes)
+    compile_kotlin(jdk, find_kotlinc(), ensure_host_jar(args.spw_dir), classes)
+    finish_package(jdk, classes, args.install_root)
+
+
+def finish_package(jdk: Path, classes: Path, install_root: Path | None) -> None:
     libraries = package_libraries(jdk)
     package_path = package(classes, libraries)
     install = install_tree(classes, libraries)
-    if args.install_root:
-        target = args.install_root / 'spw-listen-stats'
+    if install_root:
+        target = install_root / 'spw-listen-stats'
         if target.exists():
             shutil.rmtree(target)
         shutil.copytree(install, target)

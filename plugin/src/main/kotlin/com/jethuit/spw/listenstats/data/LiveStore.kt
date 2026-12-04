@@ -1,10 +1,13 @@
 package com.jethuit.spw.listenstats.data
 
 import com.jethuit.spw.listenstats.PluginLog
+import com.jethuit.spw.listenstats.data.LocalStatsDb.LiveRow
+import com.jethuit.spw.listenstats.data.LocalStatsDb.LiveRows
 import kotlinx.serialization.json.*
-import androidx.compose.runtime.mutableStateListOf
 import java.nio.file.Files
 import java.nio.file.Path
+import java.time.ZoneId
+import java.util.concurrent.CancellationException
 import java.util.concurrent.Future
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
@@ -32,7 +35,8 @@ data class LiveSession(
     val lifecycleId: String? = null,
     var rejectedHostIds: Set<String> = emptySet(),
     val observedOriginMs: Long? = null,
-    var path: String = ""
+    var path: String = "",
+    val audioFingerprint: String? = null
 ) {
     fun copyForStore(): LiveSession = copy(spans = spans.toMutableList(), hostAliases = hostAliases.toSet(), rejectedHostIds = rejectedHostIds.toSet())
     fun copyForDisplay(): LiveSession = copyForStore()
@@ -42,26 +46,49 @@ data class LiveSession(
     fun event(libraryId: String = DataFiles.sourceId()) = ListeningEvent("live:$id",
         trackMeta(),
         recordedSpans(),
-        aliases = hostAliases + setOfNotNull(hostId), approximate = approximate, libraryId = libraryId)
+        aliases = hostAliases + setOfNotNull(hostId), approximate = approximate, libraryId = libraryId,
+        audioFingerprint = audioFingerprint)
 }
 
 object LiveStore {
     private const val MAX_TRACKED_REVISIONS = 256
 
-    // Entries are replaced, never mutated after publication. toList() retains an ordered,
-    // structurally shared snapshot in O(1), including for concurrent merges.
-    private val sessions = mutableStateListOf<LiveSession>()
-    private val indices = HashMap<String, Int>()
-    private val sessionsByTrack = HashMap<String, MutableList<String>>()
+    // The startup path reads only a sequence bound. Retain rows accessed or modified in
+    // this enable session, and hydrate the whole history only if a full merge needs it.
+    // Published sessions are replaced, never mutated.
+    private val storageOrder = compareBy<LiveRow> { it.seq }.thenBy { it.rowId }
+    private val sessions = LinkedHashMap<String, LiveRow>()
+    private val sessionsByTrack = HashMap<String, MutableSet<String>>()
+    private val openIds = LinkedHashSet<String>()
+    private val rejectedIds = LinkedHashSet<String>()
+    private val loadedTracks = HashSet<String>()
+    private var allLoaded = false
+    private var openLoaded = false
+    private var rejectedLoaded = false
+    private var nextSequence = 0
+    private var initialSequence = 0
     private val pendingDirtyIds = LinkedHashSet<String>()
+    private var writeInProgress = false
     private var loadedDirectory: Path? = null
+    private var openedRevision = 0L
+    private var rollupReady = false
 
     // Tracks which trackIds changed at each revision so StatsStore can incrementally
     // re-merge only the playing song instead of re-aggregating the entire history.
     private val recentChanges = LinkedHashMap<Long, Set<String>>()
     private var minTrackedRevision = 0L
 
-    @Synchronized private fun records(): List<LiveSession> = sessions.toList()
+    @Synchronized private fun records(): List<LiveSession> {
+        if (!allLoaded) {
+            readRowsLocked(LiveRows.All)
+            val ordered = sessions.values.sortedWith(storageOrder)
+            sessions.clear()
+            ordered.forEach { sessions[it.session.id] = it }
+            allLoaded = true
+            loadedTracks.clear()
+        }
+        return sessions.values.map { it.session }
+    }
     private var writable = true
     @Volatile private var error: String? = null
     private val writer = ThreadPoolExecutor(0, 1, 5, TimeUnit.SECONDS, LinkedBlockingQueue<Runnable>(),
@@ -72,6 +99,10 @@ object LiveStore {
     private val mutationRevision = AtomicLong()
     @Synchronized fun storageError(): String? = error
     @Synchronized fun revision(): Long = mutationRevision.get()
+
+    @Synchronized internal fun canUseRollup(revision: Long): Boolean =
+        rollupReady && writable && error == null && !writeInProgress && pendingDirtyIds.isEmpty() &&
+            revision == mutationRevision.get() && loadedDirectory == dataDirectory()
 
     private fun recordRevisionLocked(changedTracks: Set<String>?) {
         val rev = mutationRevision.incrementAndGet()
@@ -107,25 +138,37 @@ object LiveStore {
 
     @Synchronized
     internal fun sessionsForTrack(trackId: String): List<LiveSession> {
+        if (!allLoaded && loadedTracks.add(trackId)) readRowsLocked(LiveRows.ByTrack, trackId)
         val ids = sessionsByTrack[trackId] ?: return emptyList()
-        return ids.mapNotNull { id -> indices[id]?.let { sessions[it] } }
+        return ids.map { sessions.getValue(it) }.sortedWith(storageOrder).map { it.session }
     }
 
     @Synchronized
-    internal fun hasAnyRejectedHostIds(): Boolean =
-        sessions.any { it.rejectedHostIds.isNotEmpty() }
+    internal fun hasAnyRejectedHostIds(): Boolean {
+        loadRejectedLocked()
+        return rejectedIds.isNotEmpty()
+    }
 
-    @Synchronized fun load() {
-        pendingSave?.get()
-        pendingSave = null
+    fun load() = drainPending { loadLocked() }
+
+    private fun loadLocked() {
         recordRevisionLocked(null)
-        indices.clear()
+        openedRevision = mutationRevision.get()
         sessions.clear()
         sessionsByTrack.clear()
+        openIds.clear()
+        rejectedIds.clear()
+        loadedTracks.clear()
+        allLoaded = false
+        openLoaded = false
+        rejectedLoaded = false
+        nextSequence = 0
+        initialSequence = 0
         pendingDirtyIds.clear()
+        rollupReady = false
         writable = true
         error = null
-        val directory = DataFiles.directory().toAbsolutePath().normalize()
+        val directory = dataDirectory()
         if (loadedDirectory != null && loadedDirectory != directory) {
             LocalStatsDb.close()
         }
@@ -134,8 +177,6 @@ object LiveStore {
         val dbFile = LocalStatsDb.databasePath(directory)
         val hasDb = Files.isRegularFile(dbFile)
         val hasLegacy = Files.isRegularFile(legacyFile)
-        if (!hasDb && !hasLegacy) return
-
         try {
             if (hasLegacy && (!hasDb || !LocalStatsDb.isLiveJsonMigrated(directory))) {
                 val migrated = parseLegacyLiveJson(legacyFile)
@@ -143,18 +184,60 @@ object LiveStore {
                 LocalStatsDb.migrateLiveJson(directory, source, migrated)
                 PluginLog.info("migrated ${migrated.size} live sessions from live-sessions.json to listen-stats.db")
             }
-            val loaded = LocalStatsDb.loadLiveSessions(directory)
-            sessions.addAll(loaded.sessions)
-            sessions.forEachIndexed { index, record ->
-                indices[record.id] = index
-                sessionsByTrack.getOrPut(record.trackId) { mutableListOf() }.add(record.id)
-            }
-            pendingDirtyIds.addAll(loaded.repairedIds)
+            if (hasDb || hasLegacy) nextSequence = LocalStatsDb.nextLiveSequence(directory)
+            initialSequence = nextSequence
+            rollupReady = true
         } catch (failure: Exception) {
-            // Never replace unreadable historical data with an empty database.
-            writable = false
-            error = "实时记录文件无法读取，已保留原文件；新记录暂时仅在内存中"
-            PluginLog.error("live sessions unreadable; preserving original file", failure)
+            readFailedLocked(failure)
+        }
+    }
+
+    private fun dataDirectory(): Path = DataFiles.directory().toAbsolutePath().normalize()
+
+    private fun readRowsLocked(selection: LiveRows, value: String? = null) {
+        val directory = loadedDirectory ?: return
+        if (!writable || !Files.isRegularFile(LocalStatsDb.databasePath(directory))) return
+        try {
+            for (row in LocalStatsDb.readLiveSessions(directory, selection, value)) {
+                if (row.session.id in sessions) continue
+                publishLocked(row)
+                if (row.repaired) pendingDirtyIds.add(row.session.id)
+            }
+        } catch (failure: Exception) {
+            readFailedLocked(failure)
+        }
+    }
+
+    private fun readFailedLocked(failure: Exception) {
+        // Never overwrite unreadable history. Already observed sessions remain available.
+        writable = false
+        error = "实时记录文件无法读取，已保留原文件；新记录暂时仅在内存中"
+        recordRevisionLocked(null)
+        PluginLog.error("live sessions unreadable; preserving original file", failure)
+    }
+
+    private fun publishLocked(row: LiveRow) {
+        val session = row.session
+        val previous = sessions.put(session.id, row)?.session
+        if (previous != null && previous.trackId != session.trackId) {
+            sessionsByTrack[previous.trackId]?.remove(session.id)
+        }
+        sessionsByTrack.getOrPut(session.trackId) { LinkedHashSet() }.add(session.id)
+        if (session.finalized) openIds.remove(session.id) else openIds.add(session.id)
+        if (session.rejectedHostIds.isEmpty()) rejectedIds.remove(session.id) else rejectedIds.add(session.id)
+    }
+
+    private fun loadOpenLocked() {
+        if (!allLoaded && !openLoaded) {
+            readRowsLocked(LiveRows.Open)
+            openLoaded = true
+        }
+    }
+
+    private fun loadRejectedLocked() {
+        if (!allLoaded && !rejectedLoaded) {
+            readRowsLocked(LiveRows.Rejected)
+            rejectedLoaded = true
         }
     }
 
@@ -211,18 +294,35 @@ object LiveStore {
     }
 
     /** Wait for any pending storage write and close the local SQLite database handle. */
-    fun close() {
-        val pending = synchronized(this) {
-            pendingSave.also { pendingSave = null }
-        }
-        runCatching { pending?.get() }
+    fun close() = drainPending {
+        rollupReady = false
+        recordRevisionLocked(null)
+        openedRevision = mutationRevision.get()
         LocalStatsDb.close()
+    }
+
+    private fun drainPending(action: () -> Unit) {
+        while (true) {
+            val pending = synchronized(this) {
+                val previous = pendingSave
+                if (previous == null || previous.isDone) {
+                    pendingSave = null
+                    action()
+                    return
+                }
+                previous
+            }
+            try {
+                pending.get()
+            } catch (_: CancellationException) {
+                // A more recent queued write replaced the one we were awaiting.
+            }
+        }
     }
 
     @Synchronized private fun enqueueSave(replaceable: Boolean): Future<*>? {
         if (!writable) return null
-        val directory = DataFiles.directory().toAbsolutePath().normalize()
-        if (loadedDirectory == null) loadedDirectory = directory
+        val directory = loadedDirectory ?: dataDirectory().also { loadedDirectory = it }
         // A newer save supersedes an unstarted queued task. Pending dirty IDs stay accumulated
         // in pendingDirtyIds and are drained atomically when the task actually executes.
         val previous = pendingSave
@@ -232,42 +332,52 @@ object LiveStore {
     }
 
     private fun writeDirty(directory: Path) {
-        val (entries, hadError) = synchronized(this) {
+        val (entries, previousError) = synchronized(this) {
             if (!writable) return
-            val snapshot = pendingDirtyIds.mapNotNull { id ->
-                indices[id]?.let { seq -> seq to sessions[seq] }
+            if (pendingDirtyIds.isEmpty() && error == null) return
+            val snapshot = pendingDirtyIds.map { id ->
+                val row = sessions.getValue(id)
+                row.seq to row.session
             }
             pendingDirtyIds.clear()
-            snapshot to (error != null)
+            writeInProgress = true
+            snapshot to error
         }
-        if (entries.isEmpty() && !hadError) return
-        val previousError = error
         try {
             val source = DataFiles.sourceId(directory)
             LocalStatsDb.upsertLiveSessions(directory, source, entries)
             synchronized(this) {
-                error = null
-                if (error != previousError) recordRevisionLocked(emptySet())
+                if (writable) {
+                    error = null
+                    if (previousError != null) recordRevisionLocked(emptySet())
+                }
             }
         } catch (failure: Exception) {
             synchronized(this) {
-                if (loadedDirectory == directory) {
-                    entries.forEach { (_, session) -> pendingDirtyIds.add(session.id) }
+                entries.forEach { (_, session) -> pendingDirtyIds.add(session.id) }
+                if (writable) {
+                    error = "实时记录保存失败：${failure.message}"
+                    if (error != previousError) recordRevisionLocked(emptySet())
                 }
-                error = "实时记录保存失败：${failure.message}"
-                if (error != previousError) recordRevisionLocked(emptySet())
             }
             PluginLog.error("saving live sessions failed", failure)
+        } finally {
+            synchronized(this) { writeInProgress = false }
         }
     }
 
-    @Synchronized fun upsert(session: LiveSession) {
-        val index = indices[session.id]
-        val previous = index?.let { sessions[it] }
+    fun upsert(session: LiveSession) = upsert(session, null)
+
+    @Synchronized internal fun upsert(session: LiveSession, fingerprints: TrackFingerprintIndex.Snapshot?) {
+        if (!allLoaded && session.id !in sessions) readRowsLocked(LiveRows.ById, session.id)
+        val row = sessions[session.id]
+        val previous = row?.session
         val oldHostId = previous?.hostId
         val oldAliases = previous?.hostAliases.orEmpty()
         val rejected = previous?.rejectedHostIds.orEmpty() + session.rejectedHostIds
-        val updated = session.copyForStore().also {
+        val fingerprint = previous?.audioFingerprint ?: session.audioFingerprint ?: fingerprints?.fingerprint(session.trackMeta())
+        val stored = if (fingerprint == session.audioFingerprint) session else session.copy(audioFingerprint = fingerprint)
+        val updated = stored.copyForStore().also {
             // The accumulator may still hold a pre-migration copy of this session.
             if (oldHostId != null) {
                 it.hostId = oldHostId
@@ -279,13 +389,14 @@ object LiveStore {
             if (it.hostId?.let { alias -> rejectedHostAlias(alias, rejected) } == true) it.hostId = null
         }
         if (previous == updated) return
-        if (index == null) {
-            indices[updated.id] = sessions.size
-            sessions.add(updated)
-            sessionsByTrack.getOrPut(updated.trackId) { mutableListOf() }.add(updated.id)
-        } else sessions[index] = updated
+        val replacement = if (row == null) {
+            LiveRow(nextSequence, updated).also { nextSequence = Math.incrementExact(nextSequence) }
+        } else {
+            row.copy(session = updated)
+        }
+        publishLocked(replacement)
         pendingDirtyIds.add(updated.id)
-        recordRevisionLocked(setOf(updated.trackId))
+        recordRevisionLocked(setOfNotNull(updated.trackId, previous?.trackId))
     }
 
     private fun hostRowId(alias: String): String? =
@@ -314,39 +425,69 @@ object LiveStore {
      * observed again. Graceful stops finalize sessions and are never resumed.
      */
     @Synchronized fun findOpen(trackId: String, nowMs: Long = System.currentTimeMillis()): LiveSession? {
+        loadOpenLocked()
         val cutoff = nowMs - 6 * 60 * 60 * 1000L
-        return sessionsForTrack(trackId)
-            .filter { !it.finalized && it.startTimeMs >= cutoff }
-            .maxByOrNull { it.startTimeMs }
+        return openIds.asSequence().map { sessions.getValue(it) }
+            .filter { it.session.trackId == trackId && it.session.startTimeMs >= cutoff }
+            .maxWithOrNull(compareBy<LiveRow> { it.session.startTimeMs }.then(storageOrder.reversed()))
+            ?.session
             ?.copyForDisplay()
     }
 
     /** Called only for the first valid playback observation after initialization. */
-    @Synchronized fun recoverOpen(trackId: String, nowMs: Long = System.currentTimeMillis(), deferSave: Boolean = false): LiveSession? {
-        val recovered = findOpen(trackId, nowMs)
-        finalizeOpenExcept(recovered?.id, deferSave)
+    fun recoverOpen(trackId: String, nowMs: Long = System.currentTimeMillis(), deferSave: Boolean = false): LiveSession? {
+        val (recovered, save) = synchronized(this) {
+            val open = findOpen(trackId, nowMs)
+            open to finalizeOpenLocked(open?.id, deferSave)
+        }
+        if (!deferSave) save?.get()
         return recovered
     }
 
-    @Synchronized fun finalizeOpenExcept(keepId: String? = null, deferSave: Boolean = false) {
+    fun finalizeOpenExcept(keepId: String? = null, deferSave: Boolean = false) {
+        val save = synchronized(this) { finalizeOpenLocked(keepId, deferSave) }
+        if (!deferSave) save?.get()
+    }
+
+    private fun finalizeOpenLocked(keepId: String?, deferSave: Boolean): Future<*>? {
+        loadOpenLocked()
         val changedTracks = LinkedHashSet<String>()
-        sessions.toList().filter { !it.finalized && it.id != keepId }.forEach {
-            val finalized = it.copy(finalized = true)
-            sessions[indices.getValue(it.id)] = finalized
+        for (id in openIds.toList()) {
+            if (id == keepId) continue
+            val row = sessions.getValue(id)
+            val finalized = row.session.copy(finalized = true)
+            publishLocked(row.copy(session = finalized))
             pendingDirtyIds.add(finalized.id)
             changedTracks.add(finalized.trackId)
         }
-        if (changedTracks.isNotEmpty()) {
-            recordRevisionLocked(changedTracks)
-            if (deferSave) requestSave() else save()
-        }
+        if (changedTracks.isEmpty()) return null
+        recordRevisionLocked(changedTracks)
+        return enqueueSave(replaceable = deferSave)
     }
 
     fun snapshot() = records().map { it.copyForDisplay() }
-    @Synchronized fun size() = sessions.size
+    @Synchronized fun size(): Int {
+        if (allLoaded || !writable || initialSequence == 0) return sessions.size
+        val directory = loadedDirectory ?: return sessions.size
+        if (!Files.isRegularFile(LocalStatsDb.databasePath(directory))) return sessions.size
+        return try {
+            LocalStatsDb.countLiveSessionsBefore(directory, initialSequence) +
+                sessions.values.count { it.seq >= initialSequence }
+        } catch (failure: Exception) {
+            readFailedLocked(failure)
+            sessions.size
+        }
+    }
 
     /** Apply local identity repairs before stale backup aliases can join unrelated plays. */
-    fun correctImportedEvents(events: List<ListeningEvent>) = correctImportedEvents(events, records())
+    fun correctImportedEvents(events: List<ListeningEvent>): List<ListeningEvent> {
+        if (events.isEmpty()) return events
+        val records = synchronized(this) {
+            loadRejectedLocked()
+            rejectedIds.map { sessions.getValue(it).session }
+        }
+        return correctImportedEvents(events, records)
+    }
 
     private fun correctImportedEvents(events: List<ListeningEvent>, records: List<LiveSession>): List<ListeningEvent> {
         val repairs = records.filter { it.rejectedHostIds.isNotEmpty() }.associateBy { "live:${it.id}" }
@@ -364,7 +505,7 @@ object LiveStore {
 
     internal data class TrackMatchResult(
         val liveEvents: List<ListeningEvent>,
-        val repairedRecords: List<LiveSession>
+        val liveRevision: Long
     )
 
     /**
@@ -375,12 +516,14 @@ object LiveStore {
         trackId: String,
         hostListensForTrack: List<ListenEntry>,
         source: String,
-        trackVisible: (TrackMeta) -> Boolean
+        trackVisible: (TrackMeta) -> Boolean,
+        liveRevision: Long,
+        fingerprints: TrackFingerprintIndex.Snapshot? = null
     ): TrackMatchResult {
         val trackRecords = sessionsForTrack(trackId)
         val orderedTrack = trackRecords.filter { it.durationMs > 0 && trackVisible(it.trackMeta()) }
             .sortedBy { firstObserved(it) }
-        if (orderedTrack.isEmpty()) return TrackMatchResult(emptyList(), emptyList())
+        if (orderedTrack.isEmpty()) return TrackMatchResult(emptyList(), liveRevision)
 
         val prefix = "host:$source:"
         val sortedHost = hostListensForTrack.sortedBy { it.startTimeMs }
@@ -404,20 +547,25 @@ object LiveStore {
                 else orderedTrack.getOrNull(index - 1)
             }
         )
-        publishRepairs(repairs, changedInputs)
+        recordFingerprints(trackRecords, repairs, changedInputs, fingerprints)
+        val matchedRevision = publishRepairs(repairs, changedInputs, liveRevision)
         val liveEvents = buildLiveEvents(orderedTrack, repairs, prefix, source)
-        val updatedTrackRecords = if (repairs.isEmpty()) trackRecords else trackRecords.map { repairs[it.id] ?: it }
-        return TrackMatchResult(liveEvents, updatedTrackRecords)
+        return TrackMatchResult(liveEvents, matchedRevision)
     }
 
     private fun computeImmediatePredecessors(
         orderedTrack: List<LiveSession>,
         trackVisible: (TrackMeta) -> Boolean
     ): Map<String, LiveSession?> {
+        // Only a preceding piece of the same track can continue an older playback.
+        // Distinct plays (including those that restart at zero) need no global scan.
+        val targetIds = orderedTrack.zipWithNext().mapNotNullTo(HashSet()) { (previous, next) ->
+            next.id.takeIf { continues(previous, next) }
+        }
+        if (targetIds.isEmpty()) return emptyMap()
         val allVisible = records().filter { it.durationMs > 0 && trackVisible(it.trackMeta()) }
             .sortedBy { firstObserved(it) }
-        val targetIds = orderedTrack.map { it.id }.toHashSet()
-        val result = HashMap<String, LiveSession?>(orderedTrack.size)
+        val result = HashMap<String, LiveSession?>(targetIds.size)
         for (index in allVisible.indices) {
             val item = allVisible[index]
             if (item.id in targetIds) {
@@ -431,15 +579,19 @@ object LiveStore {
         host: StatsData,
         importedEvents: List<ListeningEvent> = emptyList(),
         trackVisible: (TrackMeta) -> Boolean = TrackVisibility.Snapshot()::isVisible
-    ): StatsData = PerformanceProbe.measure("LiveStore.merge") {
-        mergeInternal(host, importedEvents, trackVisible)
-    }
+    ): StatsData = mergeWithRevision(host, importedEvents, trackVisible, revision()).data
 
-    private fun mergeInternal(
+    internal data class MergeResult(val data: StatsData, val liveRevision: Long)
+
+    internal fun mergeWithRevision(
         host: StatsData,
         importedEvents: List<ListeningEvent>,
-        trackVisible: (TrackMeta) -> Boolean
-    ): StatsData {
+        trackVisible: (TrackMeta) -> Boolean,
+        liveRevision: Long,
+        zone: ZoneId = ZoneId.systemDefault(),
+        bridge: TrackIdentityBridge? = null,
+        fingerprints: TrackFingerprintIndex.Snapshot? = null
+    ): MergeResult = PerformanceProbe.measure("LiveStore.merge") {
         val source = DataFiles.sourceId()
         val visibleIds = host.tracks.filterValues(trackVisible).keys
         val missingTrackIds = mutableSetOf<String>()
@@ -451,6 +603,11 @@ object LiveStore {
         val original = records()
         val ordered = original.filter { it.durationMs > 0 && trackVisible(it.trackMeta()) }
             .sortedBy { firstObserved(it) }
+        val recovered = if (bridge == null) emptyList() else original.filter { record ->
+            if (record.durationMs <= 0) return@filter false
+            val track = record.trackMeta()
+            !trackVisible(track) && bridge.resolve(source, track, record.audioFingerprint) != null
+        }.sortedBy(::firstObserved)
         val hostEvents = PerformanceProbe.measure("LiveStore.buildHostEvents") {
             visibleHost.listens.map { listen ->
                 val track = visibleHost.tracks[listen.trackId] ?: run {
@@ -463,10 +620,10 @@ object LiveStore {
             }
         }
         val hostRows = PerformanceProbe.measure("LiveStore.indexHostRows") {
-            if (ordered.isEmpty()) emptyMap() else visibleHost.listens.associateBy { it.id }
+            if (ordered.isEmpty() && recovered.isEmpty()) emptyMap() else visibleHost.listens.associateBy { it.id }
         }
         val byTrack = PerformanceProbe.measure("LiveStore.groupHostByTrack") {
-            if (ordered.isEmpty()) emptyMap() else
+            if (ordered.isEmpty() && recovered.isEmpty()) emptyMap() else
                 visibleHost.listens.groupBy { it.trackId }.mapValues { (_, rows) -> rows.sortedBy { it.startTimeMs } }
         }
         val nextHostStart = PerformanceProbe.measure("LiveStore.buildNextHostStart") {
@@ -484,12 +641,45 @@ object LiveStore {
                 previousFor = { index, _ -> ordered.getOrNull(index - 1) }
             )
         }
-        publishRepairs(repairs, changedInputs)
+        recordFingerprints(original, repairs, changedInputs, fingerprints)
+        val matchedRevision = publishRepairs(repairs, changedInputs, liveRevision)
         val liveEvents = PerformanceProbe.measure("LiveStore.buildLiveEvents") {
             buildLiveEvents(ordered, repairs, prefix, source)
         }
-        return ListeningEvents.aggregate(visibleHost.copy(missingHostTrackIds = missingTrackIds), hostEvents + liveEvents +
-            correctImportedEvents(importedEvents, if (repairs.isEmpty()) original else original.map { repairs[it.id] ?: it }).filter { trackVisible(it.track) })
+        val recoveredEvents = if (recovered.isEmpty()) emptyList() else {
+            // Reconcile retained history against the original host rows for this view only.
+            val (matched) = reconcileOrderedSessions(recovered, prefix, hostRows, byTrack, nextHostStart) { index, _ ->
+                recovered.getOrNull(index - 1)
+            }
+            buildLiveEvents(recovered, matched, prefix, source)
+        }
+        val corrected = correctImportedEvents(importedEvents,
+            if (repairs.isEmpty()) original else original.map { repairs[it.id] ?: it }).filter {
+            trackVisible(it.track) || bridge?.resolve(it.libraryId, it.track, it.audioFingerprint) != null
+        }
+        val data = ListeningEvents.aggregate(visibleHost.copy(missingHostTrackIds = missingTrackIds),
+            hostEvents + liveEvents + recoveredEvents + corrected, zone, bridge)
+        MergeResult(data, matchedRevision)
+    }
+
+    private fun recordFingerprints(
+        records: List<LiveSession>,
+        repairs: MutableMap<String, LiveSession>,
+        changedInputs: MutableList<LiveSession>,
+        fingerprints: TrackFingerprintIndex.Snapshot?
+    ) {
+        if (fingerprints == null) return
+        val known = HashMap<TrackMeta, String?>()
+        for (original in records) {
+            val record = repairs[original.id] ?: original
+            if (record.audioFingerprint != null) continue
+            val track = record.trackMeta()
+            if (track.path.isBlank()) continue
+            val digest = if (track in known) known[track] else fingerprints.fingerprint(track).also { known[track] = it }
+            if (digest == null) continue
+            if (record === original) changedInputs.add(original)
+            repairs[record.id] = record.copy(audioFingerprint = digest)
+        }
     }
 
     private fun reconcileOrderedSessions(
@@ -499,7 +689,7 @@ object LiveStore {
         byTrack: Map<String, List<ListenEntry>>,
         nextHostStart: Map<String, Long>,
         previousFor: (Int, LiveSession) -> LiveSession?
-    ): Pair<Map<String, LiveSession>, List<LiveSession>> {
+    ): Pair<MutableMap<String, LiveSession>, MutableList<LiveSession>> {
         val assigned = mutableMapOf<String, MutableList<LiveSession>>()
         val repairs = mutableMapOf<String, LiveSession>()
         val changedInputs = mutableListOf<LiveSession>()
@@ -556,28 +746,37 @@ object LiveStore {
         return repairs to changedInputs
     }
 
-    private fun publishRepairs(repairs: Map<String, LiveSession>, changedInputs: List<LiveSession>) {
-        if (repairs.isEmpty()) return
+    private fun publishRepairs(
+        repairs: Map<String, LiveSession>,
+        changedInputs: List<LiveSession>,
+        liveRevision: Long
+    ): Long {
+        if (repairs.isEmpty()) return liveRevision
         // Publish only repairs whose input still has the same identity. Playback or a new
         // enable session may have replaced a record while the host matching ran.
-        val write = synchronized(this) {
+        val (write, matchedRevision) = synchronized(this) {
+            if (liveRevision < openedRevision) return liveRevision
             val appliedTracks = LinkedHashSet<String>()
             for (record in changedInputs) {
                 val updated = repairs.getValue(record.id)
-                val index = indices[record.id] ?: continue
-                if (sessions[index] === record) {
-                    sessions[index] = updated
+                val row = sessions[record.id] ?: continue
+                if (row.session === record) {
+                    publishLocked(row.copy(session = updated))
                     pendingDirtyIds.add(updated.id)
                     appliedTracks.add(updated.trackId)
                 }
             }
-            if (appliedTracks.isNotEmpty()) {
-                recordRevisionLocked(appliedTracks)
-                enqueueSave(replaceable = false)
-            } else null
+            if (appliedTracks.isEmpty()) return liveRevision
+            // The current merge already reflects its own repairs. An intervening sample,
+            // storage-status change, or another merge's repair must still invalidate it.
+            val previousRevision = mutationRevision.get()
+            recordRevisionLocked(appliedTracks)
+            val coveredRevision = if (previousRevision == liveRevision) mutationRevision.get() else liveRevision
+            enqueueSave(replaceable = false) to coveredRevision
         }
         // A completed identity repair is durable before returning it to backup callers.
         write?.get()
+        return matchedRevision
     }
 
     private fun buildLiveEvents(
@@ -595,7 +794,8 @@ object LiveStore {
                     track = events.fold(first.track) { known, piece -> ListeningEvents.mergeTrack(known, piece.track) },
                     spans = ListeningEvents.unionSpans(events.flatMap { it.spans }),
                     aliases = events.flatMap { it.aliases + it.id }.toSet() - first.id,
-                    approximate = events.any { it.approximate }
+                    approximate = events.any { it.approximate },
+                    audioFingerprint = events.mapNotNull { it.audioFingerprint }.distinct().singleOrNull()
                 )
             }
 }

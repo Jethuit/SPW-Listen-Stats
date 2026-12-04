@@ -14,10 +14,13 @@ data class ListeningEvent(
     val approximate: Boolean = false,
     val libraryId: String = DataFiles.sourceId(),
     // Observed evidence is retained separately from the estimated remainder in spans.
-    val preciseSpans: List<ListeningSpan>? = null
+    val preciseSpans: List<ListeningSpan>? = null,
+    val audioFingerprint: String? = null
 ) {
     val durationMs: Long get() = spans.sumOf { it.durationMs }
     fun observedSpans(): List<ListeningSpan> = preciseSpans ?: if (approximate) emptyList() else spans
+    internal fun scopedTrackId(localLibrary: String): String =
+        if (libraryId == localLibrary) track.id else "$libraryId:${track.id}"
 }
 
 object ListeningEvents {
@@ -115,13 +118,17 @@ object ListeningEvents {
             } ?: chosen
             val metadata = candidates.filter { it.track.id == identity.track.id }.map { it.track }
                 .reduce(::mergeTrack)
+            val fingerprint = candidates.asSequence().filter {
+                it.libraryId == identity.libraryId && it.track.id == identity.track.id
+            }.mapNotNull { it.audioFingerprint }.distinct().singleOrNull()
             val precise = unionSpans(candidates.flatMap { it.observedSpans() })
             val usePrecise = precise.sumOf { it.durationMs } >= chosen.durationMs
             val merged = chosen.copy(track = metadata, libraryId = identity.libraryId,
                 aliases = allKeys - chosen.id,
                 spans = if (usePrecise) precise else withApproximateRemainder(chosen, precise),
                 approximate = if (usePrecise) false else chosen.approximate,
-                preciseSpans = if (usePrecise || precise.isEmpty()) null else precise)
+                preciseSpans = if (usePrecise || precise.isEmpty()) null else precise,
+                audioFingerprint = fingerprint)
             groups[merged.id] = merged
             allKeys.forEach { owners[it] = merged.id }
         } }
@@ -129,48 +136,72 @@ object ListeningEvents {
     }
 
     fun aggregate(base: StatsData, input: List<ListeningEvent>, zone: ZoneId = ZoneId.systemDefault()): StatsData =
-        PerformanceProbe.measure("ListeningEvents.aggregate") { aggregateInternal(base, input, zone) }
+        aggregate(base, input, zone, null)
 
-    private fun aggregateInternal(base: StatsData, input: List<ListeningEvent>, zone: ZoneId): StatsData {
+    internal fun aggregate(
+        base: StatsData, input: List<ListeningEvent>, zone: ZoneId, bridge: TrackIdentityBridge?
+    ): StatsData = PerformanceProbe.measure("ListeningEvents.aggregate") { aggregateInternal(base, input, zone, bridge) }
+
+    private fun aggregateInternal(
+        base: StatsData, input: List<ListeningEvent>, zone: ZoneId, bridge: TrackIdentityBridge?
+    ): StatsData {
         val daily = linkedMapOf<LocalDate, Long>()
         val hourly = linkedMapOf<LocalDate, LongArray>()
         val tracks = linkedMapOf<String, TrackMeta>()
         val metadata = linkedMapOf<String, TrackMeta>()
         val counts = linkedMapOf<String, Int>()
         val durations = linkedMapOf<String, Long>()
+        val bridgedTrackIds = linkedMapOf<String, String>()
+        val bridgedTracks = linkedMapOf<String, Pair<TrackMeta, TrackMeta>>()
         val localLibrary = DataFiles.sourceId()
-        fun localTrackId(event: ListeningEvent) =
-            if (event.libraryId == localLibrary) event.track.id else "${event.libraryId}:${event.track.id}"
         // Current library / already resolved local metadata wins. Incoming backups only fill gaps.
         // Resolve before the session union so choosing a longer old snapshot cannot choose its tags.
         PerformanceProbe.measure("ListeningEvents.aggregateMetadata") { for (event in input) {
-            val trackId = localTrackId(event)
+            val trackId = event.scopedTrackId(localLibrary)
             val meta = if (event.track.id == trackId) event.track else event.track.copy(id = trackId)
             metadata[trackId] = (metadata[trackId] ?: base.tracks[trackId])?.let { mergeTrack(it, meta) } ?: meta
         } }
         val events = PerformanceProbe.measure("ListeningEvents.aggregateResolve") { union(input).mapNotNull { original ->
             val event = original.since(base.statisticsStart) ?: return@mapNotNull null
-            val trackId = localTrackId(event)
+            val trackId = event.scopedTrackId(localLibrary)
             val meta = if (event.track.id == trackId) event.track else event.track.copy(id = trackId)
             val resolved = metadata[trackId]?.let { mergeTrack(it, meta) } ?: meta
-            tracks[trackId] = resolved
             val eventTrack = if (resolved.id == event.track.id) resolved else resolved.copy(id = event.track.id)
-            if (event.track == eventTrack) event else event.copy(track = eventTrack)
+            val current = bridge?.resolve(event.libraryId, event.track, event.audioFingerprint)
+            if (current != null) {
+                bridgedTrackIds[event.id] = current.id
+                val fallback = resolved.copy(id = current.id)
+                val existing = bridgedTracks[current.id]?.second
+                bridgedTracks[current.id] = current to (existing?.let { mergeTrack(it, fallback) } ?: fallback)
+                event // The original metadata and timing evidence remain available to backup/export.
+            } else {
+                if (bridge != null && !bridge.isVisible(event.track)) return@mapNotNull null
+                tracks[trackId] = resolved
+                if (event.track == eventTrack) event else event.copy(track = eventTrack)
+            }
         } }
+        for ((id, pair) in bridgedTracks) {
+            val (current, historical) = pair
+            val preferred = tracks[id]?.let { mergeTrack(current, it) } ?: current
+            tracks[id] = mergeTrack(preferred, historical)
+        }
         PerformanceProbe.measure("ListeningEvents.aggregateTimeSplit") { for (event in events) {
-            val trackId = if (event.libraryId == localLibrary) event.track.id else "${event.libraryId}:${event.track.id}"
+            val historicalId = event.scopedTrackId(localLibrary)
+            val trackId = bridgedTrackIds[event.id] ?: historicalId
             event.spans.forEach { TimeSplitter.split(it.startMs, it.durationMs, zone, daily, hourly) }
             val eventDuration = event.durationMs
             if (eventDuration > 0L) {
                 durations[trackId] = (durations[trackId] ?: 0L) + eventDuration
             }
-            if (event.track.durationMs > 0 && eventDuration >= event.track.durationMs / 2.0) {
+            val songDuration = metadata[historicalId]?.durationMs?.takeIf { it > 0L } ?: event.track.durationMs
+            if (songDuration > 0 && eventDuration >= songDuration / 2.0) {
                 counts[trackId] = (counts[trackId] ?: 0) + 1
             }
         } }
         return base.copy(listens = if (base.statisticsStart == 0L) base.listens else emptyList(),
             events = events, dailyMillis = daily, hourlyMillis = hourly,
             tracks = tracks, playCounts = counts, loadedAt = System.currentTimeMillis(),
-            trackDurations = durations)
+            trackDurations = durations, bridgedTrackIds = bridgedTrackIds,
+            missingHostTrackIds = base.missingHostTrackIds - bridgedTracks.keys)
     }
 }

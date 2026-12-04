@@ -21,9 +21,9 @@ private fun isolate(root: Path, name: String) {
     PluginState.pluginPath = root.resolve("$name/workshop/plugins/listenstats").toString()
     LiveStore.load()
 }
-private fun flushTracker() {
-    val f = PlaybackTracker::class.java.getDeclaredField("executor").apply { isAccessible = true }
-    (f.get(PlaybackTracker) as ExecutorService).submit {}.get(4, TimeUnit.SECONDS)
+private fun flushTracker(tracker: PlaybackTrackerSession) {
+    val f = PlaybackTrackerSession::class.java.getDeclaredField("executor").apply { isAccessible = true }
+    (f.get(tracker) as ExecutorService).submit {}.get(4, TimeUnit.SECONDS)
 }
 
 fun main(args: Array<String>) {
@@ -118,19 +118,20 @@ fun main(args: Array<String>) {
         }
         WorkshopApi.instance = Proxy.newProxyInstance(WorkshopApi::class.java.classLoader,
             arrayOf(WorkshopApi::class.java)) { _, method, _ -> if (method.name == "getPlayback") playback else null } as WorkshopApi
-        PlaybackTracker.initialize()
+        val tracker = PlaybackTrackerSession()
+        tracker.initialize()
         try {
-            PlaybackTracker.onIsPlayingChanged(true); flushTracker()
-            PlaybackTracker.onPositionUpdated(0); flushTracker()
-            PlaybackTracker.onPositionUpdated(1_000); flushTracker()
-            Thread.sleep(20); PlaybackTracker.onPositionUpdated(1_020); flushTracker()
+            tracker.onIsPlayingChanged(true); flushTracker(tracker)
+            tracker.onPositionUpdated(0); flushTracker(tracker)
+            tracker.onPositionUpdated(1_000); flushTracker(tracker)
+            Thread.sleep(20); tracker.onPositionUpdated(1_020); flushTracker(tracker)
             val before = LiveStore.snapshot().sumOf { it.durationMs }
-            PlaybackTracker.onIsPlayingChanged(false); flushTracker()
-            PlaybackTracker.onIsPlayingChanged(true); flushTracker()
-            PlaybackTracker.onPositionUpdated(1_020); flushTracker()
-            Thread.sleep(20); PlaybackTracker.onPositionUpdated(1_040); flushTracker()
+            tracker.onIsPlayingChanged(false); flushTracker(tracker)
+            tracker.onIsPlayingChanged(true); flushTracker(tracker)
+            tracker.onPositionUpdated(1_020); flushTracker(tracker)
+            Thread.sleep(20); tracker.onPositionUpdated(1_040); flushTracker(tracker)
             check(LiveStore.snapshot().sumOf { it.durationMs } > before)
-        } finally { PlaybackTracker.shutdown() }
+        } finally { tracker.close() }
     }
     test("a longer host snapshot preserves precise cross-hour and cross-day locations through backup roundtrips") {
         isolate(root, "precise-distribution")
@@ -234,19 +235,20 @@ fun main(args: Array<String>) {
         }
         WorkshopApi.instance = Proxy.newProxyInstance(WorkshopApi::class.java.classLoader,
             arrayOf(WorkshopApi::class.java)) { _, method, _ -> if (method.name == "getPlayback") playback else null } as WorkshopApi
-        PlaybackTracker.initialize()
+        val tracker = PlaybackTrackerSession()
+        tracker.initialize()
         try {
             for (i in 0L..4L) {
-                PlaybackTracker.onPositionUpdated(60_000 + i * 20); flushTracker(); Thread.sleep(20)
+                tracker.onPositionUpdated(60_000 + i * 20); flushTracker(tracker); Thread.sleep(20)
             }
             val recorded = LiveStore.snapshot().sumOf { it.durationMs }
             check(recorded > 0 && recorded < 1_000L) { "Mid-play enable did not record observed time: $recorded" }
-            PlaybackTracker.onIsPlayingChanged(false); flushTracker()
+            tracker.onIsPlayingChanged(false); flushTracker(tracker)
             for (i in 5L..7L) {
-                PlaybackTracker.onPositionUpdated(60_000 + i * 20); flushTracker(); Thread.sleep(20)
+                tracker.onPositionUpdated(60_000 + i * 20); flushTracker(tracker); Thread.sleep(20)
             }
             check(LiveStore.snapshot().sumOf { it.durationMs } == recorded)
-        } finally { PlaybackTracker.shutdown() }
+        } finally { tracker.close() }
     }
     println("$cases review fix regression groups passed")
 }

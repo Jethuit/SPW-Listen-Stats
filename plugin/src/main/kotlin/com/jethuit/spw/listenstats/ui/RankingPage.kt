@@ -632,19 +632,20 @@ private fun ArtistMonogram(name: String) {
 internal fun Cover(trackId: String) {
     val colors = LocalStatsColors.current
     val targetPx = with(LocalDensity.current) { RankingCoverSize.roundToPx() }
-    var image by remember(trackId, targetPx) { mutableStateOf<ImageBitmap?>(null) }
-    LaunchedEffect(trackId, targetPx) {
+    val covers = remember { CoverStore.currentCache() }
+    var image by remember(covers, trackId, targetPx) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(covers, trackId, targetPx) {
         if (!CoverStore.canLoad(trackId)) return@LaunchedEffect
         while (image == null) {
             val started = System.nanoTime()
-            image = CoverStore.load(trackId, targetPx)
+            image = covers.load(trackId, targetPx)
             CoverDiagnostics.display(
                 trackId,
                 targetPx,
                 (System.nanoTime() - started) / 1_000_000,
                 image != null
             )
-            if (image == null) delay(CoverStore.retryDelayMillis(trackId))
+            if (image == null) delay(covers.retryDelayMillis(trackId))
         }
     }
     val bitmap = image

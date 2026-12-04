@@ -6,7 +6,7 @@ import java.nio.file.Path
 
 /** Applies the selected deletion policy without destroying durable history. */
 object TrackVisibility {
-    private fun pathOf(raw: String): Path? = runCatching {
+    internal fun pathOf(raw: String): Path? = runCatching {
         if (raw.startsWith("file:", ignoreCase = true)) Path.of(URI(raw)) else Path.of(raw)
     }.getOrNull()
 
@@ -28,7 +28,9 @@ object TrackVisibility {
         private val paths = HashMap<String, Boolean>()
         private fun visible(raw: String): Boolean = paths.getOrPut(raw) { isVisiblePath(raw) }
         fun isVisible(track: TrackMeta): Boolean = visible(track.path.trim())
-        fun matches(previous: Snapshot): Boolean =
-            previous.paths.all { (path, wasVisible) -> visible(path) == wasVisible }
+        fun matches(previous: Snapshot): Boolean = matches(previous.paths)
+        internal fun matches(previous: Map<String, Boolean>): Boolean =
+            previous.all { (path, wasVisible) -> visible(path) == wasVisible }
+        internal fun checkedPaths(): Map<String, Boolean> = paths.toMap()
     }
 }

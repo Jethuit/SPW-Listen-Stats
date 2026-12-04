@@ -1,0 +1,249 @@
+@file:OptIn(androidx.compose.runtime.InternalComposeApi::class)
+
+package com.jethuit.spw.listenstats.ui
+
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Composer
+import androidx.compose.runtime.currentComposer
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.WindowInfo
+import androidx.compose.ui.unit.Dp
+import com.jethuit.spw.listenstats.PluginLog
+import java.lang.invoke.MethodHandle
+import java.lang.invoke.MethodHandles
+import java.lang.invoke.MethodType
+
+/**
+ * Opaque handle to a host-side SaltUI `PopupBackdrop` instance (available on SPW 1.20+).
+ * Null when running on hosts without SaltUI 3.1 `PopupMenuMaterial.Glass` (such as SPW 1.19),
+ * allowing callers to fall back cleanly to standard SaltUI / Material surfaces.
+ */
+class HostGlassSource internal constructor(internal val raw: Any)
+
+val LocalStatsGlassSource = staticCompositionLocalOf<HostGlassSource?> { null }
+
+/**
+ * Bridges to the host SPW 1.20's native `PopupMenuMaterial.Glass` rendering pipeline
+ * (`PopupBackdrop` + `PopupMenuDefaults.style(PopupMenuMaterial.Glass)` + `menuMaterial`),
+ * keeping a single `.spmod` package compatible with SPW 1.19.
+ *
+ * All reflective lookups happen once at initialization and validate exact JVM signatures via
+ * `MethodHandles`; if a future host changes or removes these classes, it falls back safely.
+ */
+internal object HostSaltGlass {
+    // PopupMenuDefaults.style defaults: keep material (bit 0 = 0), default all 4 colors (bits 1..4).
+    private const val StyleDefaultColorsMask = 2 or 4 or 8 or 16
+    // SmoothRoundedRectangleShape defaults: keep radius (bit 0 = 0), default smoothing & topOnly.
+    private const val ShapeDefaultOptionsMask = 2 or 4
+
+    private class Handles(
+        val newBackdrop: MethodHandle,
+        val backdropSourceModifier: MethodHandle,
+        val popupMenuDefaultsInstance: Any,
+        val glassMaterialEnum: Any,
+        val popupMenuStyle: MethodHandle,
+        val darkGlassLuminanceLimit: MethodHandle,
+        val newSmoothShape: MethodHandle,
+        val menuMaterial: MethodHandle
+    )
+
+    private val resolution: Result<Handles> by lazy { resolve() }
+    private val handles: Handles? get() = resolution.getOrNull()
+
+    /**
+     * On Compose Desktop, Popups share the host Skiko canvas unless `compose.layers.type`
+     * forces separate native windows/components. Glass inside a Popup can only sample the
+     * main page's backdrop when the Popup shares the host canvas.
+     */
+    val popupSharesHostCanvas: Boolean
+        get() {
+            val layerType = System.getProperty("compose.layers.type")
+            return layerType != "WINDOW" && layerType != "COMPONENT"
+        }
+
+    fun diagnostics(): String {
+        val status = resolution.fold(
+            onSuccess = { "available" },
+            onFailure = { failure ->
+                val reason = failure.message?.lineSequence()?.firstOrNull()
+                "unavailable(${listOfNotNull(failure.javaClass.simpleName, reason).joinToString(" ")})"
+            }
+        )
+        return "glassHandles=$status; popupSharesHostCanvas=$popupSharesHostCanvas"
+    }
+
+    fun createBackdrop(windowInfo: WindowInfo): HostGlassSource? {
+        val h = handles ?: return null
+        return runCatching { HostGlassSource(h.newBackdrop.invoke(windowInfo)) }.getOrNull()
+    }
+
+    fun applySource(modifier: Modifier, source: HostGlassSource?): Modifier {
+        if (source == null) return modifier
+        val h = handles ?: return modifier
+        return runCatching {
+            val sourceMod = h.backdropSourceModifier.invoke(source.raw) as Modifier
+            modifier.then(sourceMod)
+        }.getOrDefault(modifier)
+    }
+
+    fun createShape(cornerRadius: Dp): Any? {
+        val h = handles ?: return null
+        return runCatching {
+            h.newSmoothShape.invoke(cornerRadius.value, 0f, false, ShapeDefaultOptionsMask, null)
+        }.getOrNull()
+    }
+
+    fun applyMenuGlass(
+        modifier: Modifier,
+        source: HostGlassSource,
+        shape: Any,
+        isDark: Boolean,
+        textColorValue: Long,
+        composer: Composer
+    ): Modifier? {
+        val h = handles ?: return null
+        val style = h.popupMenuStyle.invoke(
+            h.popupMenuDefaultsInstance,
+            h.glassMaterialEnum,
+            0L,
+            0L,
+            0L,
+            0L,
+            composer,
+            6,
+            StyleDefaultColorsMask
+        )
+        val luminanceLimit = if (isDark) {
+            h.darkGlassLuminanceLimit.invoke(style, textColorValue) as Float?
+        } else {
+            null
+        }
+        return h.menuMaterial.invoke(
+            modifier,
+            shape,
+            style,
+            source.raw,
+            isDark,
+            luminanceLimit,
+            composer,
+            0
+        ) as Modifier
+    }
+
+    private fun resolve(): Result<Handles> {
+        // Resolve exclusively from the host classloader that owns Compose Modifier so
+        // PopupBackdrop, PopupMenuDefaults, and SaltTheme come from the same SPW host runtime.
+        return runCatching {
+            val loader = checkNotNull(Modifier::class.java.classLoader) { "Compose classloader unavailable" }
+            val lookup = MethodHandles.publicLookup()
+            val backdropClass = Class.forName("com.moriafly.salt.ui.popup.PopupBackdrop", false, loader)
+            val materialEnumClass = Class.forName("com.moriafly.salt.ui.popup.PopupMenuMaterial", false, loader)
+            val styleClass = Class.forName("com.moriafly.salt.ui.popup.PopupMenuStyle", false, loader)
+            val defaultsClass = Class.forName("com.moriafly.salt.ui.popup.PopupMenuDefaults", false, loader)
+            val surfaceKt = Class.forName("com.moriafly.salt.ui.popup.MenuSurfaceMaterialKt", false, loader)
+            val smoothShapeClass = Class.forName("com.moriafly.salt.ui.internal.SmoothRoundedRectangleShape", false, loader)
+            val markerClass = Class.forName("kotlin.jvm.internal.DefaultConstructorMarker", false, loader)
+
+            val newBackdrop = lookup.findConstructor(
+                backdropClass,
+                MethodType.methodType(Void.TYPE, WindowInfo::class.java)
+            )
+            val backdropSourceModifier = lookup.findVirtual(
+                backdropClass,
+                "getSourceModifier",
+                MethodType.methodType(Modifier::class.java)
+            )
+            val defaultsInstance = defaultsClass.getField("INSTANCE").get(null)
+            val glassEnum = materialEnumClass.getField("Glass").get(null)
+            val popupMenuStyle = lookup.findVirtual(
+                defaultsClass,
+                "style-zf8z9n0",
+                MethodType.methodType(
+                    styleClass,
+                    materialEnumClass,
+                    java.lang.Long.TYPE,
+                    java.lang.Long.TYPE,
+                    java.lang.Long.TYPE,
+                    java.lang.Long.TYPE,
+                    Composer::class.java,
+                    Integer.TYPE,
+                    Integer.TYPE
+                )
+            )
+            val darkGlassLuminanceLimit = lookup.findStatic(
+                surfaceKt,
+                "darkGlassLuminanceLimit-4WTKRHQ",
+                MethodType.methodType(Float::class.javaObjectType, styleClass, java.lang.Long.TYPE)
+            )
+            val newSmoothShape = lookup.findConstructor(
+                smoothShapeClass,
+                MethodType.methodType(
+                    Void.TYPE,
+                    java.lang.Float.TYPE,
+                    java.lang.Float.TYPE,
+                    java.lang.Boolean.TYPE,
+                    Integer.TYPE,
+                    markerClass
+                )
+            )
+            val menuMaterial = lookup.findStatic(
+                surfaceKt,
+                "menuMaterial",
+                MethodType.methodType(
+                    Modifier::class.java,
+                    Modifier::class.java,
+                    smoothShapeClass,
+                    styleClass,
+                    backdropClass,
+                    java.lang.Boolean.TYPE,
+                    Float::class.javaObjectType,
+                    Composer::class.java,
+                    Integer.TYPE
+                )
+            )
+            PluginLog.info("host SaltUI PopupMenuMaterial.Glass bridge enabled")
+            Handles(
+                newBackdrop = newBackdrop,
+                backdropSourceModifier = backdropSourceModifier,
+                popupMenuDefaultsInstance = defaultsInstance,
+                glassMaterialEnum = glassEnum,
+                popupMenuStyle = popupMenuStyle,
+                darkGlassLuminanceLimit = darkGlassLuminanceLimit,
+                newSmoothShape = newSmoothShape,
+                menuMaterial = menuMaterial
+            )
+        }.onFailure { failure ->
+            PluginLog.info("host SaltUI PopupMenuMaterial.Glass unavailable, using fallback surfaces: ${failure.javaClass.simpleName}")
+        }
+    }
+}
+
+@Composable
+internal fun rememberHostGlassSource(): HostGlassSource? {
+    val windowInfo = LocalWindowInfo.current
+    return remember(windowInfo) { HostSaltGlass.createBackdrop(windowInfo) }
+}
+
+internal fun Modifier.hostGlassSource(source: HostGlassSource?): Modifier =
+    HostSaltGlass.applySource(this, source)
+
+@Composable
+internal fun Modifier.hostGlass(
+    source: HostGlassSource,
+    cornerRadius: Dp
+): Modifier {
+    val colors = LocalStatsColors.current
+    val shape = remember(cornerRadius) { HostSaltGlass.createShape(cornerRadius) } ?: return this
+    val composer = currentComposer
+    return HostSaltGlass.applyMenuGlass(
+        modifier = this,
+        source = source,
+        shape = shape,
+        isDark = colors.isDark,
+        textColorValue = colors.text.value.toLong(),
+        composer = composer
+    ) ?: this
+}

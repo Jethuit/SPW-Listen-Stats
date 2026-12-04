@@ -11,9 +11,17 @@ import java.time.LocalDate
 import java.nio.file.Files
 import java.nio.file.Path
 import com.jethuit.spw.listenstats.ui.HostFont
+import com.jethuit.spw.listenstats.ui.StatsPage
+import com.jethuit.spw.listenstats.ui.StatsPageDialog
+import com.jethuit.spw.listenstats.ui.StatsViewModel
+import com.jethuit.spw.listenstats.PageOptions
 import androidx.compose.ui.text.font.FontFamily
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 
 fun main(args: Array<String>) {
+    checkStatisticsViewModel()
     val fontBytes = HostFont.readBytes("MiSansRegular", null)!!
     val fontDir = Path.of(args.single()).resolve("fonts")
     Files.createDirectories(fontDir)
@@ -116,4 +124,42 @@ fun main(args: Array<String>) {
     }
     println("PASS host light/dark selection overrides OS; OS fallback and safe material wrapping remain supported")
     println("8 UI regression groups passed; rendered UI still requires user review")
+}
+
+private fun checkStatisticsViewModel() = runBlocking {
+    val today = LocalDate.of(2026, 12, 4)
+    val writes = Channel<Map<String, String>>(Channel.UNLIMITED)
+    val model = StatsViewModel(this) { writes.trySend(it).getOrThrow() }
+    model.use {
+        model.openPage(PageOptions(), today, StatsPage.Overview)
+        model.selectDay(today)
+        model.selectChart(ChartType.Line)
+        model.showDialog(StatsPageDialog.DateRange)
+        model.confirmRange(today.minusDays(6), today)
+        check(model.state.value.dialog == null && model.state.value.options.range == RangePreset.Custom)
+        check(withTimeout(2_000L) { writes.receive() } == mapOf(
+            "range" to RangePreset.Custom.storage,
+            "selectedDate" to "",
+            "chartType" to ChartType.Line.storage,
+            "customStart" to today.minusDays(6).toString(),
+            "customEnd" to today.toString()
+        ))
+        check(writes.tryReceive().isFailure)
+
+        model.selectPage(StatsPage.Ranking)
+        model.selectRankPage(3, scrollBottom = true)
+        model.search("合成")
+        check(model.state.value.rankPage == 1 && model.state.value.scrollBottomRequest == 1)
+        model.selectRankingMode(RankingMode.Album)
+        model.openPage(PageOptions(), today, StatsPage.Overview)
+        check(model.state.value.query.isEmpty() && model.state.value.scrollBottomRequest == 0)
+        check(model.state.value.options.rankingMode == RankingMode.Album &&
+            model.state.value.options.customStart == today.minusDays(6))
+        model.showDialog(StatsPageDialog.About)
+        check(model.dismissDialog() && !model.dismissDialog())
+    }
+    check(writes.tryReceive().getOrThrow() == mapOf("rankingMode" to RankingMode.Album.storage))
+    model.selectChart(ChartType.Bar)
+    check(writes.tryReceive().isFailure)
+    println("PASS page state events, debounced preferences, immediate reopen, and stop flush")
 }

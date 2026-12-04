@@ -26,18 +26,23 @@ fun main(args: Array<String>) {
     check(realCache.read(realCache.identity(path)!!) == targets)
     println("OFFLINE host=$path cache_validate_ms=${(System.nanoTime() - validateStarted) / 1_000_000}; includes realpath+full SHA256+JSON, no real hooks")
     val names = mutableMapOf<String, String>()
-    fun owner(value: String): String = if (value.startsWith("com/xuncorp/voxzen/") || value.any { it.code > 127 })
+    fun owner(value: String): String = if (value != "com/xuncorp/voxzen/service/PlaybackController" &&
+        (value.startsWith("com/xuncorp/voxzen/") || value.any { it.code > 127 }))
         names.getOrPut(value) { "test/renamed/Type${names.size}" } else value
     fun descriptor(value: String) = Regex("L([^;]+);").replace(value) { "L${owner(it.groupValues[1])};" }
     fun method(value: HostMethod) = HostMethod(owner(value.owner),
-        if (owner(value.owner) != value.owner && !value.name.startsWith("<")) "renamed_${value.name}" else value.name,
+        if (owner(value.owner) != value.owner && !value.name.startsWith("<") &&
+            value.name != "addToPlayNext" && value.name != "invokeSuspend") "renamed_${value.name}" else value.name,
         descriptor(value.descriptor))
     fun field(value: HostField) = HostField(owner(value.owner),
         if (owner(value.owner) != value.owner) "renamed_${value.name}" else value.name, descriptor(value.descriptor))
     fun site(value: HostUiSite) = HostUiSite(method(value.target), owner(value.caller))
     val renamed = HostUiDiscovery.discover(HostBytecodeIndex(index.methods.map { body ->
-        body.copy(method = method(body.method), calls = body.calls.map(::method), fields = body.fields.map(::field))
-    }, index.fields.map(::field)))
+        body.copy(method = method(body.method), calls = body.calls.map(::method), fields = body.fields.map(::field),
+            staticCalls = body.staticCalls.map(::method), constructedTypes = body.constructedTypes.map(::owner))
+    }, index.fields.map(::field), index.queueClasses.map { (name, shape) ->
+        owner(name) to shape.copy(parent = shape.parent?.let(::owner), instanceFields = shape.instanceFields.map(::field))
+    }.toMap()))
     check(renamed.page == site(targets.page) && renamed.layer == site(targets.layer))
     check(renamed.navigation.navigate == method(targets.navigation.navigate))
     check(renamed.navigation.back == method(targets.navigation.back))
@@ -52,6 +57,9 @@ fun main(args: Array<String>) {
     check(renamed.sidebar!!.control == method(targets.sidebar!!.control))
     check(renamed.sidebar!!.route == method(targets.sidebar!!.route))
     check(renamed.sidebar!!.style == site(targets.sidebar!!.style))
+    check(renamed.queueNotification == targets.queueNotification?.let {
+        QueueNotificationTarget(method(it.coroutine), field(it.items), method(it.success))
+    })
     println("PASS renamed application classes, methods and fields retain all structural targets")
 
     fun rejected(label: String, bodies: List<HostMethodBody>) {
@@ -87,6 +95,20 @@ fun main(args: Array<String>) {
     val noSidebar = HostUiDiscovery.discover(HostBytecodeIndex(index.methods - sidebarBody, index.fields))
     check(noSidebar.sidebar == null && noSidebar.caption == targets.caption && noSidebar.warnings.isNotEmpty())
     println("PASS optional sidebar discovery fails independently and preserves the titlebar entry")
+
+    val queue = targets.queueNotification
+    if (queue != null) {
+        val coroutine = checkNotNull(index.body(queue.coroutine))
+        for (bodies in listOf(
+            index.methods - coroutine,
+            index.methods.map { if (it === coroutine) it.copy(staticCalls = it.staticCalls + queue.success) else it }
+        )) {
+            val withoutQueue = HostUiDiscovery.discover(HostBytecodeIndex(bodies, index.fields, index.queueClasses))
+            check(withoutQueue.queueNotification == null && !withoutQueue.queueNotificationWarning.isNullOrBlank())
+            check(withoutQueue.navigation == targets.navigation && withoutQueue.warnings.isEmpty())
+        }
+        println("PASS unavailable or ambiguous queue notifications retain core discovery and record a fallback reason")
+    } else check(!targets.queueNotificationWarning.isNullOrBlank())
 
     HostUiRuntime.activate(bridge).use {
         check(HostUiRuntime.current === bridge)
@@ -229,6 +251,12 @@ private fun checkTargetCache(bridge: HostUiBridge) {
     check(runCase("cached reflection failure falls back", targets = bad) == (1 to 1))
     val badTheme = bridge.targets.copy(theme = bridge.targets.theme!!.copy(dark = bridge.targets.theme!!.dark.copy(name = "missingTheme")))
     check(runCase("cached optional reflection failure falls back", targets = badTheme) == (1 to 1))
+    bridge.targets.queueNotification?.let { queue ->
+        val badQueue = bridge.targets.copy(queueNotification = queue.copy(success = queue.success.copy(name = "missingQueueSuccess")))
+        check(runCase("cached queue reflection failure falls back", targets = badQueue) == (1 to 1))
+    }
+    val withoutQueue = bridge.targets.copy(queueNotification = null, queueNotificationWarning = "Synthetic unsupported queue coroutine")
+    check(runCase("cached structural queue fallback remains reusable", targets = withoutQueue) == (0 to 1))
     for (failure in listOf(SecurityException("theme denied"), java.util.concurrent.CancellationException("theme cancelled"))) {
         val deniedTheme = bridge.targets.copy(theme = bridge.targets.theme!!.copy(dark = bridge.targets.theme!!.dark.copy(owner = "test/DeniedTheme")))
         val deniedLoader = object : ClassLoader(bridge.javaClass.classLoader) {

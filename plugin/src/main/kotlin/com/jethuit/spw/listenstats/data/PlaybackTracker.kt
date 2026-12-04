@@ -1,11 +1,11 @@
 package com.jethuit.spw.listenstats.data
 
+import com.jethuit.spw.listenstats.PluginSession
 import com.xuncorp.spw.workshop.api.PlaybackExtensionPoint
 import com.xuncorp.spw.workshop.api.WorkshopApi
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.TimeUnit
 
 /** Callback timestamps, not async lookup completion times. Pauses never fill the gaps. */
 class PlaybackAccumulator(
@@ -139,11 +139,12 @@ class PlaybackAccumulator(
     private fun resetBaseline() { position = -1L; nano = 0; wall = 0 }
 }
 
-/** Serialized callbacks; generation guards cover lookups returning after stop/re-enable. */
-object PlaybackTracker {
+/** One enable session owns the callback queue and playback evidence. */
+internal class PlaybackTrackerSession : AutoCloseable {
     private val lock = Any()
-    private var executor = newExecutor()
-    private var generation = 0L
+    private val executor = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "ListenStats-Playback").apply { isDaemon = true }
+    }
     private var active = false
     private var accumulator = PlaybackAccumulator(::persistSession)
     private var lastSaveNano = 0L
@@ -151,36 +152,34 @@ object PlaybackTracker {
     private var positionSerial = 0L
     private var observedTrack: TrackMeta? = null
     private var stableTrackId: String? = null
+    private var fingerprintSessionId: String? = null
+    private var fingerprintAttemptNano = 0L
 
     fun diagnostics(): String = synchronized(lock) {
-        "trackerActive=$active; generation=$generation; liveSessions=${LiveStore.size()}"
+        "trackerActive=$active; liveSessions=${LiveStore.size()}"
     }
 
     fun initialize() = synchronized(lock) {
-        generation++
-        observationRevision++
-        positionSerial = 0
-        observedTrack = null
-        stableTrackId = null
-        if (executor.isShutdown) executor = newExecutor()
+        check(!active && !executor.isShutdown)
         LiveStore.load()
         accumulator = PlaybackAccumulator(::persistSession) { track -> LiveStore.recoverOpen(track.id, deferSave = true) }
         lastSaveNano = System.nanoTime()
         active = true
     }
 
-    fun shutdown() {
-        val old = synchronized(lock) {
+    override fun close() {
+        val wasActive = synchronized(lock) {
+            val result = active
             active = false
-            generation++
             observedTrack = null
-            accumulator.finish()
-            LiveStore.finalizeOpenExcept(deferSave = true)
-            LiveStore.save()
-            executor.also { it.shutdownNow() }
+            executor.shutdownNow()
+            if (result) {
+                accumulator.finish()
+                LiveStore.finalizeOpenExcept(deferSave = true)
+            }
+            result
         }
-        try { old.awaitTermination(2, TimeUnit.SECONDS) }
-        catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+        if (wasActive) LiveStore.save()
     }
 
     private fun enqueue(invalidateObservation: Boolean = false, action: () -> Unit) = synchronized(lock) {
@@ -190,11 +189,10 @@ object PlaybackTracker {
             observationRevision++
             observedTrack = null
         }
-        val expected = generation
         try {
             executor.execute {
                 synchronized(lock) {
-                    if (!active || generation != expected) return@execute
+                    if (!active) return@execute
                     action()
                 }
             }
@@ -226,14 +224,13 @@ object PlaybackTracker {
         val nano = System.nanoTime()
         synchronized(lock) {
             if (!active) return
-            val expected = generation
             val revision = observationRevision
             val serial = ++positionSerial
             val before = observedTrack
             try {
                 executor.execute {
                     if (!synchronized(lock) {
-                        if (!active || generation != expected) false
+                        if (!active) false
                         else if (revision != observationRevision || serial != positionSerial) {
                             accumulator.suspendSampling()
                             false
@@ -246,7 +243,7 @@ object PlaybackTracker {
                         }
                     } catch (_: Exception) { null }
                     synchronized(lock) {
-                        if (!active || generation != expected) return@execute
+                        if (!active) return@execute
                         if (revision != observationRevision || serial != positionSerial ||
                             System.nanoTime() - nano > 3_000_000_000L) {
                             accumulator.suspendSampling()
@@ -290,15 +287,15 @@ object PlaybackTracker {
         }
     }
 
-    // Lyrics prefetch is not a track-change notification and must never create sessions.
-    fun onMediaItemHint(mediaItem: PlaybackExtensionPoint.MediaItem) = Unit
-
     private fun persistSession(session: LiveSession) {
-        LiveStore.upsert(session)
+        val now = System.nanoTime()
+        val fingerprints = if (session.id != fingerprintSessionId || now - fingerprintAttemptNano >= 10_000_000_000L) {
+            fingerprintSessionId = session.id
+            fingerprintAttemptNano = now
+            PluginSession.current?.fingerprints?.snapshotForRecording()
+        } else null
+        LiveStore.upsert(session, fingerprints)
         if (session.finalized) LiveStore.requestSave()
     }
 
-    private fun newExecutor() = Executors.newSingleThreadExecutor { task ->
-        Thread(task, "ListenStats-Playback").apply { isDaemon = true }
-    }
 }

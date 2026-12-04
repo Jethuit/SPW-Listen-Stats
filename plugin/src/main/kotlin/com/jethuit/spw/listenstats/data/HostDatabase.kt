@@ -1,18 +1,27 @@
 package com.jethuit.spw.listenstats.data
 
 import com.jethuit.spw.listenstats.PluginLog
+import java.io.DataOutputStream
+import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.FileTime
+import java.security.DigestOutputStream
+import java.security.MessageDigest
 import java.sql.Connection
+import java.sql.ResultSet
+import java.sql.SQLException
 import java.time.LocalDate
 import java.time.ZoneId
 
 /** Reads the host history while keeping an in-memory append cursor for the enable session. */
 object HostDatabase {
     private const val RECENT_ROW_WINDOW = 256L
+    private const val ROWS_PER_BLOCK = 1024
     private const val TRACK_QUERY_CHUNK = 500
+    private const val HASH_OFFSET = -3750763034362895579L
+    private const val HASH_PRIME = 1099511628211L
 
     private val cacheLock = Any()
     private var cache: Cache? = null
@@ -27,39 +36,116 @@ object HostDatabase {
         val identity: FileIdentity,
         val connection: Connection,
         var rowIdSupported: Boolean,
-        val rows: LinkedHashMap<Long, ListenEntry>,
-        val rawRows: LinkedHashMap<Long, RawListen>,
-        var maxRowId: Long,
+        var rows: LinkedHashMap<Long, ListenEntry>,
+        var rowBlocks: List<RowBlock>,
         var tracks: LinkedHashMap<String, TrackMeta>,
         var dataVersion: Long,
+        var stable: Boolean = false,
+        var digest: String? = null,
         var builtZone: ZoneId? = null,
         var builtAggregate: Boolean? = null,
         var builtData: StatsData? = null
     )
 
     private data class RowBatch(
-        val rows: List<Pair<Long, ListenEntry>>,
-        val rawRows: LinkedHashMap<Long, RawListen>,
-        val maxRowId: Long
+        val rows: LinkedHashMap<Long, ListenEntry>,
+        val blocks: List<RowBlock>
     )
 
-    private data class RawListen(
-        val id: String?,
-        val trackId: String?,
-        val startTimeMs: Long,
-        val durationMs: Long
-    )
+    private data class RowBlock(val lastRowId: Long, val rowCount: Int, val hash: Long)
+
+    private class RowHasher {
+        private var hash = HASH_OFFSET
+        private var rowCount = 0
+        private var lastRowId = 0L
+
+        fun add(rowId: Long, id: String?, trackId: String?, start: Long, duration: Long): RowBlock? {
+            addLong(rowId)
+            addText(id)
+            addText(trackId)
+            addLong(start)
+            addLong(duration)
+            lastRowId = rowId
+            rowCount++
+            return if (rowCount == ROWS_PER_BLOCK) finish() else null
+        }
+
+        fun finish(): RowBlock? {
+            if (rowCount == 0) return null
+            return RowBlock(lastRowId, rowCount, hash).also {
+                rowCount = 0
+                hash = HASH_OFFSET
+            }
+        }
+
+        private fun addLong(value: Long) {
+            for (shift in 0 until Long.SIZE_BITS step Byte.SIZE_BITS) {
+                hash = (hash xor ((value ushr shift) and 0xff)) * HASH_PRIME
+            }
+        }
+
+        private fun addText(value: String?) {
+            addLong(value?.length?.toLong() ?: -1)
+            value?.forEach { char ->
+                hash = (hash xor (char.code and 0xff).toLong()) * HASH_PRIME
+                hash = (hash xor (char.code ushr Byte.SIZE_BITS).toLong()) * HASH_PRIME
+            }
+        }
+    }
 
     data class CacheMetrics(
         val validRows: Int,
-        val rawRows: Int,
+        val rowDigestBlocks: Int,
         val trackRows: Int,
         val builtData: Boolean
     )
 
     /** Read-only diagnostics for synthetic memory analysis; does not expose cache contents. */
     fun cacheMetrics(): CacheMetrics? = synchronized(cacheLock) {
-        cache?.let { CacheMetrics(it.rows.size, it.rawRows.size, it.tracks.size, it.builtData != null) }
+        cache?.let { CacheMetrics(it.rows.size, it.rowBlocks.size, it.tracks.size, it.builtData != null) }
+    }
+
+    /** Only a completed database read can identify a reusable snapshot across plugin restarts. */
+    internal fun snapshotDigest(path: Path, data: StatsData): String? = synchronized(cacheLock) {
+        val state = cache ?: return@synchronized null
+        if (!state.stable || state.builtData !== data || state.identity.path != path.toAbsolutePath().normalize()) {
+            return@synchronized null
+        }
+        state.digest ?: digest(state).also { state.digest = it }
+    }
+
+    /** The fingerprint index reads the whole Track catalog through its own read-only connection. */
+    internal class TrackCatalogReader(databasePath: Path) : AutoCloseable {
+        private val identity = fileIdentity(databasePath)
+        private val connection = open(identity.path)
+        val identityToken: String = listOf(
+            identity.path.toString(), identity.fileKey?.toString().orEmpty(), identity.creationTime.toString()
+        ).joinToString("\u0000")
+
+        data class Catalog(val tracks: Map<String, TrackMeta>, val version: Long)
+
+        fun read(): Catalog? {
+            val version = dataVersion(connection)
+            val pathColumn = trackPathColumn(connection)
+            val tracks = LinkedHashMap<String, TrackMeta>()
+            connection.createStatement().use { statement ->
+                statement.executeQuery("SELECT ${trackColumns(pathColumn)} FROM Track ORDER BY id").use { rows ->
+                    while (rows.next()) {
+                        val track = readTrack(rows, pathColumn) ?: continue
+                        if (tracks.put(track.id, track) != null) return null
+                    }
+                }
+            }
+            return Catalog(tracks, version).takeIf { dataVersion(connection) == version }
+        }
+
+        fun stillMatches(catalog: Catalog): Boolean {
+            if (!sameFile(identity, fileIdentity(identity.path))) return false
+            // Listen and other tables can change while audio files are being sampled.
+            return dataVersion(connection) == catalog.version || read()?.tracks == catalog.tracks
+        }
+
+        override fun close() = connection.close()
     }
 
     /**
@@ -80,13 +166,12 @@ object HostDatabase {
                 val identity = fileIdentity(databasePath)
                 val state = ensureCache(identity)
                 val currentVersion = dataVersion(state.connection)
-                val changed = currentVersion != state.dataVersion
-                if (changed) {
+                if (currentVersion != state.dataVersion) {
                     PerformanceProbe.measure("HostDatabase.refreshChanged") {
                         refreshChanged(state, currentVersion)
                     }
                 }
-                if (!changed && state.builtZone == zone && state.builtAggregate == aggregate) {
+                if (state.builtZone == zone && state.builtAggregate == aggregate) {
                     state.builtData ?: buildData(state, zone, aggregate)
                 } else {
                     buildData(state, zone, aggregate)
@@ -116,15 +201,14 @@ object HostDatabase {
                 connection = connection,
                 rowIdSupported = supportsRowId(connection),
                 rows = LinkedHashMap(),
-                rawRows = LinkedHashMap(),
-                maxRowId = 0,
+                rowBlocks = emptyList(),
                 tracks = LinkedHashMap(),
                 dataVersion = 0
             )
             val versionBeforeRead = dataVersion(connection)
             fullReload(state)
-            val versionAfterRead = dataVersion(connection)
-            state.dataVersion = if (versionAfterRead == versionBeforeRead) versionAfterRead else versionBeforeRead
+            state.stable = dataVersion(connection) == versionBeforeRead
+            state.dataVersion = versionBeforeRead
             cache = state
             state
         } catch (failure: Throwable) {
@@ -152,47 +236,58 @@ object HostDatabase {
     }
 
     private fun refreshChanged(state: Cache, versionBeforeRead: Long) {
-        if (!state.rowIdSupported) {
+        state.stable = false
+        try {
+            if (!state.rowIdSupported || !refreshTail(state)) fullReload(state)
+        } catch (failure: SQLException) {
+            // A concurrent schema replacement can remove rowid between prefix and tail reads.
+            if (!state.rowIdSupported || supportsRowId(state.connection)) throw failure
+            state.rowIdSupported = false
             fullReload(state)
-            val versionAfterRead = dataVersion(state.connection)
-            state.dataVersion = if (versionAfterRead == versionBeforeRead) versionAfterRead else versionBeforeRead
-            return
         }
+        state.stable = dataVersion(state.connection) == versionBeforeRead
+        state.dataVersion = versionBeforeRead
+    }
 
-        val tailFloor = (state.maxRowId - RECENT_ROW_WINDOW).coerceAtLeast(0L)
-        if (!olderRowsMatch(state, tailFloor)) {
-            fullReload(state)
-        } else {
-            // Replace the mutable tail and append new rows in one query.
-            val tail = readRows(state.connection, rowIdSupported = true, afterRowId = tailFloor)
-            state.rawRows.keys.removeIf { it > tailFloor }
-            state.rows.keys.removeIf { it > tailFloor }
-            state.rawRows.putAll(tail.rawRows)
-            tail.rows.forEach { (rowId, entry) -> state.rows[rowId] = entry }
-            state.maxRowId = state.rawRows.keys.maxOrNull() ?: 0
-            state.tracks = readTracks(state.connection, state.rows.values.asSequence().map { it.trackId }.toSet())
+    private fun refreshTail(state: Cache): Boolean {
+        val maxRowId = state.rowBlocks.lastOrNull()?.lastRowId ?: return false
+        val floor = maxRowId.coerceAtLeast(Long.MIN_VALUE + RECENT_ROW_WINDOW) - RECENT_ROW_WINDOW
+        // Keep complete blocks only. Rebuilding the last partial block in the tail means
+        // an incrementally read digest uses the same boundaries as a fresh full scan.
+        val prefix = state.rowBlocks.takeWhile { it.rowCount == ROWS_PER_BLOCK && it.lastRowId <= floor }
+        val through = prefix.lastOrNull()?.lastRowId ?: return false
+        if (!olderRowsMatch(state, prefix, through)) return false
+
+        val tail = readRows(state.connection, rowIdSupported = true, afterRowId = through)
+        val blocks = prefix + tail.blocks
+        val trackIds = state.rows.asSequence()
+            .filter { (rowId, _) -> rowId <= through }.map { (_, row) -> row.trackId }.toMutableSet()
+        tail.rows.values.mapTo(trackIds) { it.trackId }
+        val tracks = readTracks(state.connection, trackIds)
+        if (blocks != state.rowBlocks || tracks != state.tracks) {
+            state.rows.keys.removeIf { it > through }
+            state.rows.putAll(tail.rows)
+            state.rowBlocks = blocks
+            state.tracks = tracks
             invalidateBuiltData(state)
         }
-        val versionAfterRead = dataVersion(state.connection)
-        state.dataVersion = if (versionAfterRead == versionBeforeRead) versionAfterRead else versionBeforeRead
+        return true
     }
 
     private fun fullReload(state: Cache) {
         val batch = try {
             readRows(state.connection, rowIdSupported = state.rowIdSupported, afterRowId = null)
-        } catch (failure: Throwable) {
+        } catch (failure: SQLException) {
             // A schema replacement can remove rowid. Fall back to a row-order snapshot;
             // subsequent changes will use full reloads until the table is replaced again.
-            if (!state.rowIdSupported) throw failure
+            if (!state.rowIdSupported || supportsRowId(state.connection)) throw failure
             state.rowIdSupported = false
             readRows(state.connection, rowIdSupported = false, afterRowId = null)
         }
-        state.rows.clear()
-        state.rawRows.clear()
-        state.rawRows.putAll(batch.rawRows)
-        batch.rows.forEach { (rowId, entry) -> state.rows[rowId] = entry }
-        state.maxRowId = batch.maxRowId
-        state.tracks = readTracks(state.connection, state.rows.values.asSequence().map { it.trackId }.toSet())
+        val tracks = readTracks(state.connection, batch.rows.values.asSequence().map { it.trackId }.toSet())
+        state.rows = batch.rows
+        state.rowBlocks = batch.blocks
+        state.tracks = tracks
         invalidateBuiltData(state)
     }
 
@@ -238,6 +333,7 @@ object HostDatabase {
     }
 
     private fun invalidateBuiltData(state: Cache) {
+        state.digest = null
         state.builtZone = null
         state.builtAggregate = null
         state.builtData = null
@@ -265,44 +361,42 @@ object HostDatabase {
         rowIdSupported: Boolean,
         afterRowId: Long?
     ): RowBatch {
-        val select = if (rowIdSupported) {
-            "SELECT rowid AS __rowid, id, trackId, startTime, duration FROM Listen" +
-                (if (afterRowId != null) " WHERE rowid > ?" else "") +
-                " ORDER BY rowid"
-        } else {
-            "SELECT id, trackId, startTime, duration FROM Listen" +
-                (if (afterRowId != null) " WHERE 1 = 0" else "") +
-                " ORDER BY startTime"
+        val rows = LinkedHashMap<Long, ListenEntry>()
+        val blocks = ArrayList<RowBlock>()
+        val hasher = RowHasher()
+        val predicate = if (afterRowId == null) "" else " WHERE rowid > ?"
+        scanRows(connection, rowIdSupported, predicate, afterRowId) { rowId, id, trackId, start, duration ->
+            hasher.add(rowId, id, trackId, start, duration)?.let(blocks::add)
+            if (trackId != null && duration > 0) {
+                rows[rowId] = ListenEntry(id ?: "$trackId-$start", trackId, start, duration)
+            }
         }
-        val rows = ArrayList<Pair<Long, ListenEntry>>()
-        val rawRows = LinkedHashMap<Long, RawListen>()
-        var maxRowId = 0L
+        hasher.finish()?.let(blocks::add)
+        return RowBatch(rows, blocks)
+    }
+
+    private inline fun scanRows(
+        connection: Connection,
+        rowIdSupported: Boolean,
+        predicate: String,
+        bound: Long?,
+        row: (Long, String?, String?, Long, Long) -> Unit
+    ) {
+        val select = if (rowIdSupported) {
+            "SELECT rowid, id, trackId, startTime, duration FROM Listen$predicate ORDER BY rowid"
+        } else {
+            "SELECT NULL, id, trackId, startTime, duration FROM Listen ORDER BY startTime"
+        }
         connection.prepareStatement(select).use { statement ->
-            afterRowId?.let { statement.setLong(1, it) }
+            bound?.let { statement.setLong(1, it) }
             statement.executeQuery().use { result ->
                 var syntheticRowId = 0L
                 while (result.next()) {
-                    val rowId = if (rowIdSupported) result.getLong("__rowid") else ++syntheticRowId
-                    maxRowId = maxOf(maxRowId, rowId)
-                    val start = result.getLong("startTime")
-                    val rawDuration = result.getLong("duration")
-                    val id = result.getString("id")
-                    val trackId = result.getString("trackId")
-                    val raw = RawListen(id, trackId, start, rawDuration)
-                    rawRows[rowId] = raw
-                    val validTrackId = trackId ?: continue
-                    val duration = rawDuration
-                    if (duration <= 0) continue
-                    rows += rowId to ListenEntry(
-                        id = id ?: "$validTrackId-$start",
-                        trackId = validTrackId,
-                        startTimeMs = start,
-                        durationMs = duration
-                    )
+                    val rowId = if (rowIdSupported) result.getLong(1) else ++syntheticRowId
+                    row(rowId, result.getString(2), result.getString(3), result.getLong(4), result.getLong(5))
                 }
             }
         }
-        return RowBatch(rows, rawRows, maxRowId)
     }
 
     private fun readTracks(connection: Connection, ids: Set<String>): LinkedHashMap<String, TrackMeta> =
@@ -312,31 +406,38 @@ object HostDatabase {
         val result = LinkedHashMap<String, TrackMeta>()
         if (ids.isEmpty()) return result
         val pathColumn = trackPathColumn(connection)
-        val pathSelect = pathColumn?.let { ", $it" }.orEmpty()
+        val columns = trackColumns(pathColumn)
         ids.chunked(TRACK_QUERY_CHUNK).forEach { chunk ->
             val placeholders = chunk.joinToString(",") { "?" }
             connection.prepareStatement(
-                "SELECT id, title, artist, album, albumArtist, duration$pathSelect FROM Track WHERE id IN ($placeholders)"
+                "SELECT $columns FROM Track WHERE id IN ($placeholders)"
             ).use { statement ->
                 chunk.forEachIndexed { index, id -> statement.setString(index + 1, id) }
                 statement.executeQuery().use { rows ->
                     while (rows.next()) {
-                        val id = rows.getString("id") ?: continue
-                        val title = rows.getString("title") ?: "未知歌曲"
-                        result[id] = TrackMeta(
-                            id = id,
-                            title = title,
-                            artist = rows.getString("artist").orEmpty(),
-                            album = rows.getString("album").orEmpty(),
-                            albumArtist = rows.getString("albumArtist").orEmpty(),
-                            durationMs = rows.getLong("duration"),
-                            path = pathColumn?.let { rows.getString(it) }.orEmpty()
-                        )
+                        val track = readTrack(rows, pathColumn) ?: continue
+                        result[track.id] = track
                     }
                 }
             }
         }
         return result
+    }
+
+    private fun trackColumns(pathColumn: String?): String =
+        "id, title, artist, album, albumArtist, duration" + pathColumn?.let { ", \"$it\"" }.orEmpty()
+
+    private fun readTrack(rows: ResultSet, pathColumn: String?): TrackMeta? {
+        val id = rows.getString("id") ?: return null
+        return TrackMeta(
+            id = id,
+            title = rows.getString("title") ?: "未知歌曲",
+            artist = rows.getString("artist").orEmpty(),
+            album = rows.getString("album").orEmpty(),
+            albumArtist = rows.getString("albumArtist").orEmpty(),
+            durationMs = rows.getLong("duration"),
+            path = pathColumn?.let { rows.getString(it) }.orEmpty()
+        )
     }
 
     /** Older host schemas do not expose the source path, so an empty path means unknown. */
@@ -357,22 +458,55 @@ object HostDatabase {
         return null
     }
 
-    /** data_version covers the entire database. Verify every cached prefix row before reusing it. */
-    private fun olderRowsMatch(state: Cache, through: Long): Boolean {
-        val sql = "SELECT rowid, id, trackId, startTime, duration FROM Listen WHERE rowid <= ?"
-        state.connection.prepareStatement(sql).use { statement ->
-            statement.setLong(1, through)
-            statement.executeQuery().use { rows ->
-                var seen = 0
-                while (rows.next()) {
-                    val cached = state.rawRows[rows.getLong(1)] ?: return false
-                    if (cached.id != rows.getString(2) || cached.trackId != rows.getString(3) ||
-                        cached.startTimeMs != rows.getLong(4) || cached.durationMs != rows.getLong(5)) return false
-                    seen++
-                }
-                return seen == state.rawRows.keys.count { it <= through }
+    /** data_version covers the entire database. Recompute the prefix hashes before reusing it. */
+    private fun olderRowsMatch(state: Cache, prefix: List<RowBlock>, through: Long): Boolean {
+        val hasher = RowHasher()
+        var matched = 0
+        scanRows(state.connection, rowIdSupported = true, " WHERE rowid <= ?", through) { rowId, id, trackId, start, duration ->
+            val block = hasher.add(rowId, id, trackId, start, duration)
+            if (block != null) {
+                if (block != prefix.getOrNull(matched)) return false
+                matched++
             }
         }
+        return matched == prefix.size && hasher.finish() == null
+    }
+
+    private fun digest(state: Cache): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        DataOutputStream(DigestOutputStream(OutputStream.nullOutputStream(), digest)).use { output ->
+            output.writeInt(1) // Host snapshot digest format.
+            output.writeString(state.identity.path.toString())
+            output.writeString(state.identity.fileKey?.toString().orEmpty())
+            output.writeString(state.identity.creationTime.toString())
+            output.writeBoolean(state.rowIdSupported)
+            output.writeInt(state.rowBlocks.size)
+            output.writeLong(state.rowBlocks.sumOf { it.rowCount.toLong() })
+            output.writeLong(state.rowBlocks.lastOrNull()?.lastRowId ?: 0)
+            state.rowBlocks.forEach { block ->
+                output.writeLong(block.lastRowId)
+                output.writeInt(block.rowCount)
+                output.writeLong(block.hash)
+            }
+            output.writeInt(state.tracks.size)
+            for (id in state.tracks.keys.sorted()) {
+                val track = state.tracks.getValue(id)
+                output.writeString(track.id)
+                output.writeString(track.title)
+                output.writeString(track.artist)
+                output.writeString(track.album)
+                output.writeString(track.albumArtist)
+                output.writeLong(track.durationMs)
+                output.writeString(track.path)
+            }
+        }
+        return java.util.HexFormat.of().formatHex(digest.digest())
+    }
+
+    private fun DataOutputStream.writeString(value: String) {
+        val bytes = value.toByteArray(Charsets.UTF_8)
+        writeInt(bytes.size)
+        write(bytes)
     }
 
     private fun dataVersion(connection: Connection): Long {

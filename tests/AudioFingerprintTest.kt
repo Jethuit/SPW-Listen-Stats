@@ -1,4 +1,14 @@
 import com.jethuit.spw.listenstats.data.AudioFingerprint
+import com.jethuit.spw.listenstats.data.BackupBundle
+import com.jethuit.spw.listenstats.data.BackupCodec
+import com.jethuit.spw.listenstats.data.ListeningEvent
+import com.jethuit.spw.listenstats.data.ListeningSpan
+import com.jethuit.spw.listenstats.data.LiveSession
+import com.jethuit.spw.listenstats.data.LocalStatsDb
+import com.jethuit.spw.listenstats.data.StatisticsRollups
+import com.jethuit.spw.listenstats.data.StatsData
+import com.jethuit.spw.listenstats.data.TrackMeta
+import com.jethuit.spw.listenstats.data.TrackVisibility
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -17,15 +27,17 @@ fun main(args: Array<String>) {
         val directory = Files.createDirectories(work.resolve(folder))
         return directory.resolve("song-${fileCounter++}.$extension").also { Files.write(it, bytes) }
     }
-    fun fingerprint(path: Path, durationMs: Long? = null): String =
-        checkNotNull(AudioFingerprint.compute(path, durationMs)) { "No fingerprint for $path" }
+    fun fingerprint(path: Path): String =
+        checkNotNull(AudioFingerprint.compute(path)) { "No fingerprint for $path" }
 
     val studio = mpegAudio(seed = 1, size = 300_000)
     val live = mpegAudio(seed = 2, size = 300_000)
 
     test("fingerprint format carries the algorithm version prefix") {
         val value = fingerprint(write("a", "mp3", studio))
-        check(value.startsWith("afp1:") && value.length == 5 + 32) { value }
+        check(AudioFingerprint.isSupported(value) && value.startsWith("afp1:")) { value }
+        check(!AudioFingerprint.isSupported(value.replace("afp1:", "afp9:")))
+        check(!AudioFingerprint.isSupported("afp1:" + "g".repeat(32)))
     }
     test("MP3 keeps its fingerprint across paths, ID3v2 edits, covers, APEv2 and ID3v1") {
         val plain = write("C-drive", "mp3", studio)
@@ -90,11 +102,51 @@ fun main(args: Array<String>) {
         check(payload.format == AudioFingerprint.Format.OTHER && payload.start == 0L && payload.length == wav.size.toLong())
         check(fingerprint(first) == fingerprint(write("wav/moved", "wav", wav)))
     }
-    test("optional duration mixes in whole-second buckets") {
-        val path = write("duration", "mp3", studio)
-        check(fingerprint(path, 200_100) == fingerprint(path, 200_900))
-        check(fingerprint(path, 200_900) != fingerprint(path, 201_100))
-        check(fingerprint(path, 200_100) != fingerprint(path))
+    test("optional fingerprints survive v3 backups, SQLite and the persisted rollup") {
+        val media = write("stored", "mp3", studio)
+        val value = fingerprint(media)
+        val source = "64f3d332-cf81-412f-a832-dfcee68b895d"
+        val track = TrackMeta("song", "Synthetic song", "", "", "", 200_999, media.toString())
+        val span = ListeningSpan(1_000, 2_000)
+        val event = ListeningEvent("saved", track, listOf(span), libraryId = source, audioFingerprint = value)
+        val without = event.copy(id = "older", spans = listOf(ListeningSpan(5_000, 1_000)), audioFingerprint = null)
+        val directory = Files.createTempDirectory(work, "storage-")
+        val backup = directory.resolve("stats.spwstats.gz")
+        val bundle = BackupBundle(listOf(event, without))
+        BackupCodec.writeAtomic(backup, bundle)
+        val decoded = BackupCodec.read(backup)
+        check(decoded.events.associate { it.id to it.audioFingerprint } == mapOf("saved" to value, "older" to null))
+        check(BackupCodec.decode(BackupCodec.encode(bundle)).events.all { it.audioFingerprint == null })
+
+        try {
+            val session = LiveSession("session", track.id, span.startMs, span.durationMs, track.title, "", "", "",
+                track.durationMs, finalized = true, spans = mutableListOf(span), path = track.path,
+                audioFingerprint = value)
+            LocalStatsDb.upsertLiveSessions(directory, source, listOf(0 to session))
+            LocalStatsDb.appendImportBatch(directory, backup.fileName.toString(), decoded.events, decoded.legacy)
+            LocalStatsDb.close()
+            check(LocalStatsDb.readLiveSessions(directory, LocalStatsDb.LiveRows.All).single().session == session)
+            check(LocalStatsDb.readAllImported(directory).events.toSet() == decoded.events.toSet())
+
+            val expectedPath = media.toAbsolutePath().normalize().toString()
+            val alternate = media.parent.resolve("sub").resolve("..").resolve(media.fileName).toString()
+            val stamp = LocalStatsDb.TrackFingerprint(alternate, 10, Files.size(media), value, "file-1")
+            LocalStatsDb.upsertTrackFingerprints(directory, listOf(stamp))
+            check(LocalStatsDb.readTrackFingerprints(directory) == mapOf(expectedPath to stamp.copy(path = expectedPath)))
+            val newer = stamp.copy(path = expectedPath, mtimeMs = 20, size = stamp.size + 1, fileIdentity = "file-2")
+            LocalStatsDb.upsertTrackFingerprints(directory, listOf(newer))
+            check(LocalStatsDb.readTrackFingerprints(directory) == mapOf(expectedPath to newer))
+
+            val key = StatisticsRollups.Key("host", checkNotNull(LocalStatsDb.rollupEpoch(directory)), source, "UTC", 0)
+            val base = StatsData.empty(databaseFound = true)
+            val snapshot = StatisticsRollups.capture(base.copy(events = decoded.events), TrackVisibility.Snapshot())
+            LocalStatsDb.writeRollup(directory, key, snapshot)
+            val persisted = checkNotNull(LocalStatsDb.readRollup(directory, key)).first
+            check(persisted.restore(base, TrackVisibility.Snapshot()).events == decoded.events)
+            check(LocalStatsDb.readRollup(directory, key.copy(fingerprintToken = "different index")) == null)
+        } finally {
+            LocalStatsDb.close()
+        }
     }
     test("missing, directory, empty and structurally broken files return null") {
         check(AudioFingerprint.compute(work.resolve("missing.mp3")) == null)
@@ -109,6 +161,7 @@ fun main(args: Array<String>) {
         check(AudioFingerprint.compute(write("broken", "mp3", badId3)) == null)
     }
     println("$passed audio fingerprint cases passed")
+    checkFingerprintBridge(work.resolve("bridge"))
 }
 
 private fun concat(vararg parts: ByteArray): ByteArray =

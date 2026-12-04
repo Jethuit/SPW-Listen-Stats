@@ -55,7 +55,7 @@ fun main(args: Array<String>) {
     allowLibraryRead()
     val root = Path.of(args.first()).resolve("host-memory")
     Files.createDirectories(root)
-    val output = StringBuilder("rows\tvalid_rows\traw_rows\ttrack_rows\theap_after_bytes\theap_delta_bytes\n")
+    val output = StringBuilder("rows\tvalid_rows\trow_digest_blocks\ttrack_rows\theap_after_bytes\theap_delta_bytes\n")
     try {
         listOf(10_000, 100_000, 500_000).forEach { rows ->
             val caseRoot = root.resolve(rows.toString())
@@ -70,8 +70,8 @@ fun main(args: Array<String>) {
             HostDatabase.load(database, aggregate = false)
             val after = usedHeap()
             val metrics = checkNotNull(HostDatabase.cacheMetrics())
-            output.appendLine(listOf(rows, metrics.validRows, metrics.rawRows, metrics.trackRows, after, after - before).joinToString("\t"))
-            println("rows=$rows valid_rows=${metrics.validRows} raw_rows=${metrics.rawRows} tracks=${metrics.trackRows} " +
+            output.appendLine(listOf(rows, metrics.validRows, metrics.rowDigestBlocks, metrics.trackRows, after, after - before).joinToString("\t"))
+            println("rows=$rows valid_rows=${metrics.validRows} row_digest_blocks=${metrics.rowDigestBlocks} tracks=${metrics.trackRows} " +
                 "heap_after_mb=${"%.1f".format(after / 1048576.0)} heap_delta_mb=${"%.1f".format((after - before) / 1048576.0)}")
         }
     } finally {

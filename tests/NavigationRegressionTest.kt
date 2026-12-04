@@ -2,6 +2,14 @@
 
 import com.jethuit.spw.listenstats.ui.StatsHostState
 import com.jethuit.spw.listenstats.ui.StatsNavigationHooks
+import com.jethuit.spw.listenstats.ui.StatsNavigationStateMachine
+import com.jethuit.spw.listenstats.ui.StatsNavigationStateMachine.Event
+import com.jethuit.spw.listenstats.ui.StatsNavigationStateMachine.ForwardHistory
+import com.jethuit.spw.listenstats.ui.StatsNavigationStateMachine.Opening
+import com.jethuit.spw.listenstats.ui.StatsNavigationStateMachine.OpenTicket
+import com.jethuit.spw.listenstats.ui.StatsNavigationStateMachine.Page
+import com.jethuit.spw.listenstats.ui.StatsNavigationStateMachine.State
+import com.jethuit.spw.listenstats.ui.StatsNavigationStateMachine.Transition
 import com.jethuit.spw.listenstats.ui.StatsExitMotion
 import com.jethuit.spw.listenstats.ui.StatsHostTransitionHooks
 import com.jethuit.spw.listenstats.ui.HostBackPriority
@@ -129,6 +137,7 @@ private fun checkNativePagePrototype() {
 }
 
 fun main() {
+    checkNavigationStateMachine()
     com.jethuit.spw.listenstats.ui.HostUiRuntime.activate(com.jethuit.spw.listenstats.ui.HostUiBridge(
         com.jethuit.spw.listenstats.ui.HostUiDiscovery.discover(com.jethuit.spw.listenstats.ui.HostBytecodeIndex.read(
             java.nio.file.Path.of("build/tools/spw-host.jar"))), StatsNavigationHooks::class.java.classLoader))
@@ -231,6 +240,7 @@ fun main() {
     checkRapidPluginSwitches()
     checkNativeForwardMotion()
     checkNavigationGuards()
+    checkStatisticsDialogBackPriority()
     checkStatisticsForwardRestore()
     checkConfigurationEntry()
     val stoppedBridge = com.jethuit.spw.listenstats.ui.HostUiBridge(
@@ -518,6 +528,116 @@ private fun checkNativeNoOp(marker: Any) {
     check(native.history.size == 1 && native.history[0] === native.initial)
     check(marker !== native.initial && marker == native.initial)
     println("PASS actual SPW navigate: deferred request is an equal current route and keeps same-route history unchanged")
+}
+
+private fun checkNavigationStateMachine() {
+    val ticket = OpenTicket()
+    val newer = OpenTicket()
+    val pages = listOf(Page.Hidden, Page.Entering, Page.Visible, Page.ExitingBack,
+        Page.ExitingCover(true), Page.ExitingCover(false))
+    val openings = listOf(null, Opening.PreparingOpen(ticket), Opening.AwaitingLeaveGuard(ticket))
+    for (page in pages) for (opening in openings) {
+        val state = State(page, opening, motionTicket = 8, navigationTicket = 2)
+        val canceled = state.copy(opening = null)
+        val shown = canceled.copy(page = Page.Entering, motionTicket = 9)
+        val hidden = canceled.copy(page = Page.Hidden, motionTicket = 9)
+        fun expect(event: Event, expected: State, history: ForwardHistory = ForwardHistory.Preserve) {
+            check(StatsNavigationStateMachine.transition(state, event) == Transition(expected, history)) {
+                "Unexpected navigation transition from $state on $event"
+            }
+        }
+
+        expect(Event.Show, shown, ForwardHistory.Clear)
+        expect(Event.Stop, hidden, ForwardHistory.Clear)
+        expect(Event.NavigatorChanged, canceled, ForwardHistory.Clear)
+        expect(Event.CancelOpen, canceled)
+        for (isForward in listOf(false, true)) {
+            val allowed = page == Page.Hidden || page == Page.ExitingBack || (!isForward && page is Page.ExitingCover)
+            val expected = if (allowed) state.copy(opening = Opening.PreparingOpen(newer)) else state
+            expect(Event.RequestOpen(newer, isForward), expected)
+        }
+        for (request in listOf(ticket, newer)) {
+            expect(Event.Prepared(request), if (request === ticket && opening is Opening.PreparingOpen) {
+                state.copy(opening = Opening.AwaitingLeaveGuard(ticket))
+            } else state)
+            val accepts = request === ticket && opening is Opening.AwaitingLeaveGuard
+            expect(Event.LeaveGuardAccepted(request), if (accepts) shown else state,
+                if (accepts) ForwardHistory.Clear else ForwardHistory.Preserve)
+            expect(Event.OpenFailed(request), if (request === ticket) canceled else state)
+        }
+        for (animated in listOf(false, true)) {
+            val explicitReturn = page == Page.Entering || page == Page.Visible
+            val back = when (page) {
+                Page.Hidden -> canceled
+                is Page.ExitingCover -> state
+                else -> if (animated) canceled.copy(page = Page.ExitingBack, motionTicket = if (explicitReturn) 9 else 8)
+                    else hidden
+            }
+            expect(Event.Back(animated), back, if (explicitReturn) ForwardHistory.Remember else ForwardHistory.Preserve)
+            for (native in listOf(false, true)) for (preserve in listOf(false, true)) {
+                val navigated = when {
+                    page == Page.Hidden -> state
+                    !animated -> hidden
+                    else -> canceled.copy(page = Page.ExitingCover(native),
+                        motionTicket = if (page is Page.ExitingCover) 8 else 9, navigationTicket = 3)
+                }
+                expect(Event.HostNavigated(animated, native, preserve), navigated,
+                    if (preserve) ForwardHistory.Preserve else ForwardHistory.Clear)
+            }
+        }
+        for (completingExit in listOf(false, true)) {
+            expect(Event.SpringFinished(7, completingExit), state)
+            val finished = when {
+                completingExit && (page == Page.ExitingBack || page is Page.ExitingCover) ->
+                    state.copy(page = Page.Hidden, motionTicket = 9)
+                !completingExit && page == Page.Entering -> state.copy(page = Page.Visible)
+                else -> state
+            }
+            expect(Event.SpringFinished(8, completingExit), finished)
+        }
+    }
+    println("PASS navigation state/event matrix covers requests, leave guards, returns, spring generations and teardown")
+}
+
+private fun checkStatisticsDialogBackPriority() {
+    TestNavigationRegistration().use { registration ->
+        val toolbarBack = StatsHostState::requestClose
+        val mouseBack: () -> Unit = {
+            registration.dispatch("back") { error("Statistics back reached host history") }
+        }
+        for (dialog in listOf("About", "Date range")) {
+            var openDialog: String? = dialog
+            StatsHostState.attachPresenter {
+                val wasOpen = openDialog != null
+                openDialog = null
+                wasOpen
+            }.use {
+                for (back in listOf(toolbarBack, mouseBack)) {
+                    StatsHostState.open()
+                    openDialog = dialog
+                    val ticket = StatsHostState.closeTicket
+                    back()
+                    check(openDialog == null && StatsHostState.visible && !StatsHostState.closing &&
+                        StatsHostState.closeTicket == ticket) { "$dialog must consume the first back without exiting" }
+                    back()
+                    check(StatsHostState.visible && StatsHostState.closing &&
+                        StatsHostState.exitMotion == StatsExitMotion.Return) { "Second back must close statistics after $dialog" }
+                    StatsHostState.finishClose(StatsHostState.closeTicket)
+                    check(!StatsHostState.visible)
+                }
+                StatsHostState.open()
+                openDialog = dialog
+                registration.dispatch("navigate", arrayOf("albums"))
+                check(openDialog == null && StatsHostState.navigating) { "Accepted navigation must immediately dismiss $dialog" }
+                StatsHostState.open()
+                check(openDialog == null) { "Reopening during an exit restored $dialog" }
+                openDialog = dialog
+                StatsHostState.close()
+                check(openDialog == null && !StatsHostState.visible) { "Forced teardown must dismiss $dialog" }
+            }
+        }
+    }
+    println("PASS About and Date range consume the first toolbar or mouse back; the second back closes statistics")
 }
 
 private fun checkStatisticsForwardRestore() {

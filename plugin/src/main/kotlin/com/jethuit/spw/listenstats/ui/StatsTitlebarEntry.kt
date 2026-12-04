@@ -26,7 +26,8 @@ import com.xuncorp.spw.workshop.api.hook.UiHookCall
 object StatsTitlebarEntry {
     const val ICON_RESOURCE = "/com/jethuit/spw/listenstats/icons/stats-entry.svg"
 
-    fun register(addHook: (String, String, String, List<String>, ComposableHook) -> AutoCloseable): AutoCloseable {
+    fun register(showTitlebar: () -> Boolean = { StatsEntryPlacement.showTitlebar },
+                 addHook: (String, String, String, List<String>, ComposableHook) -> AutoCloseable): AutoCloseable {
         // Resolve before installing; incompatibility must leave the main statistics hook running.
         check(HostCaptionButton.iconBytes.isNotEmpty())
         val bridge = HostUiRuntime.require()
@@ -35,7 +36,7 @@ object StatsTitlebarEntry {
         return addHook(site.target.className, site.target.name, site.callerClass, emptyList(), object : ComposableHook() {
             @Composable
             override fun Content(call: UiHookCall) {
-                if (StatsEntryPlacement.showTitlebar) StatsTitlebarButton()
+                if (bridge.acceptingActions && showTitlebar()) StatsTitlebarButton()
             }
         })
     }

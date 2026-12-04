@@ -28,24 +28,20 @@ object AudioFingerprint {
     private const val SAMPLE_BYTES = 16 * 1024
     private const val FULL_READ_LIMIT = 3 * SAMPLE_BYTES
     private const val DIGEST_BYTES = 16
-    private const val DURATION_BUCKET_MS = 1_000L
+    private val supported = Regex("$VERSION:[0-9a-f]{${DIGEST_BYTES * 2}}")
 
     enum class Format(val tag: String) { MPEG("mpeg"), FLAC("flac"), MP4("mp4"), OTHER("other") }
 
     /** Byte range of the audio payload inside the file. */
     data class Payload(val format: Format, val start: Long, val length: Long)
 
-    /**
-     * Returns `afp1:<32 hex chars>` or null when the file cannot be read or parsed.
-     *
-     * [durationMs] is optional and mixed in as whole-second buckets. A caller must either always pass it or
-     * never pass it for the same matching purpose, because passing it changes the fingerprint. Durations close
-     * to a bucket boundary can still fall into different buckets when two players measure slightly differently.
-     */
-    fun compute(path: Path, durationMs: Long? = null): String? = withChannel(path) { channel ->
+    /** Returns `afp1:<32 hex chars>` for the file's sampled payload. */
+    fun compute(path: Path): String? = withChannel(path) { channel ->
         val payload = locate(channel) ?: return@withChannel null
-        digest(channel, payload, durationMs)
+        digest(channel, payload)
     }
+
+    fun isSupported(value: String): Boolean = supported.matches(value)
 
     /** Diagnostic access to the detected payload range; null under the same conditions as [compute]. */
     fun locatePayload(path: Path): Payload? = withChannel(path) { channel -> locate(channel) }
@@ -165,12 +161,13 @@ object AudioFingerprint {
         return largestMdat
     }
 
-    private fun digest(channel: FileChannel, payload: Payload, durationMs: Long?): String {
+    private fun digest(channel: FileChannel, payload: Payload): String {
         val sha = MessageDigest.getInstance("SHA-256")
         sha.update("$VERSION\u0000${payload.format.tag}\u0000".toByteArray(Charsets.US_ASCII))
-        sha.update(ByteBuffer.allocate(16)
+        // Retain the original afp1 content-only framing.
+        sha.update(ByteBuffer.allocate(2 * Long.SIZE_BYTES)
             .putLong(payload.length)
-            .putLong(durationMs?.takeIf { it >= 0 }?.div(DURATION_BUCKET_MS) ?: -1L)
+            .putLong(-1L)
             .array())
         if (payload.length <= FULL_READ_LIMIT) {
             sha.update(readExactly(channel, payload.start, payload.length.toInt()))

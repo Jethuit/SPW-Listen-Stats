@@ -67,10 +67,11 @@ class HostSidebarSelection(control: Method) {
     }
 
     @Composable
-    fun Provider(values: Array<out ProvidedValue<*>>, content: Any) {
+    fun Provider(values: Array<out ProvidedValue<*>>, content: Any,
+                 showSidebar: Boolean = StatsEntryPlacement.showSidebar) {
         val styleIndex = values.indexOfFirst { it.compositionLocal === local }
         val original = values.getOrNull(styleIndex)?.value
-        val active = StatsEntryPlacement.showSidebar && StatsHostState.visible && !StatsHostState.closing
+        val active = showSidebar && StatsHostState.visible && !StatsHostState.closing
         val neutral = if (active && original != null) remember(original) {
             try {
                 unselected(original)

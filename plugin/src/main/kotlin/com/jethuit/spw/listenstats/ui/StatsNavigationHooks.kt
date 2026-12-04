@@ -3,6 +3,8 @@
 package com.jethuit.spw.listenstats.ui
 
 import com.jethuit.spw.listenstats.PluginLog
+import com.jethuit.spw.listenstats.ui.StatsNavigationStateMachine.Event
+import com.jethuit.spw.listenstats.ui.StatsNavigationStateMachine.OpenTicket
 import com.xuncorp.spw.workshop.api.hook.MethodHook
 import com.xuncorp.spw.workshop.api.hook.MethodHookParam
 import com.xuncorp.spw.workshop.api.WorkshopApi
@@ -32,34 +34,32 @@ object StatsNavigationHooks {
         override fun equals(other: Any?): Boolean = this === other ||
             (other is RouteKey && get() != null && get() === other.get())
     }
-    private class OpenRequest(val host: Binding, val route: RouteKey, val restore: ForwardReturn?)
+    private class OpenRequest(val host: Binding, val route: RouteKey, val restore: ForwardReturn?, val ticket: OpenTicket)
     private val expired = ReferenceQueue<Any>()
     private val requests = HashMap<RouteKey, OpenRequest>()
     private var binding: Binding? = null
-    private var pending: OpenRequest? = null
     private var forwardReturn: ForwardReturn? = null
-    private var preparationTicket = 0L
     private var registered = false
     val navigatorReady: Boolean get() = registered && binding != null
 
     fun bindNavigator(navigator: Any, currentRoute: () -> Any?, hostHandlesBack: () -> Boolean = { false },
                       forwardHistory: () -> List<Any?>? = { null },
                       navigate: (Any) -> Unit): AutoCloseable {
-        cancelPendingOpen()
-        clearForwardReturn()
+        StatsHostState.dispatch(Event.NavigatorChanged)
         val current = Binding(navigator, currentRoute, navigate, hostHandlesBack, forwardHistory)
         binding = current
         return AutoCloseable {
-            if (binding === current) { binding = null; cancelPendingOpen(); clearForwardReturn() }
+            if (binding === current) {
+                binding = null
+                StatsHostState.dispatch(Event.NavigatorChanged)
+            }
         }
     }
 
-    fun cancelPendingOpen() { pending = null; preparationTicket++ }
-
-    fun clearForwardReturn() { forwardReturn = null }
+    internal fun clearForwardReturn() { forwardReturn = null }
 
     /** One in-memory overlay step above the host's history, captured only by an explicit return. */
-    fun rememberForwardReturn() {
+    internal fun rememberForwardReturn() {
         forwardReturn = null
         val host = binding?.takeIf { registered } ?: return
         val route = host.currentRoute() ?: return
@@ -74,7 +74,7 @@ object StatsNavigationHooks {
     /** Ask other tools to leave first; they may synchronously accept or defer for draft confirmation. */
     fun openStats() {
         if (HostUiRuntime.current?.acceptingActions == false) return
-        if (StatsHostState.visible && !StatsHostState.closing) return
+        if (!StatsHostState.canRequestOpen) return
         val host = binding
         if (!registered || host == null) {
             WorkshopApi.ui.toast("统计页面导航尚未准备好，请稍后重试", WorkshopApi.Ui.ToastType.Warning)
@@ -90,7 +90,7 @@ object StatsNavigationHooks {
             WorkshopApi.ui.toast("配置页面导航尚未准备好，请稍后重试", WorkshopApi.Ui.ToastType.Warning)
             return
         }
-        cancelPendingOpen()
+        StatsHostState.dispatch(Event.CancelOpen)
         runCatching {
             host.navigate(HostPluginConfiguration.route(host.navigator.javaClass.classLoader,
                 com.jethuit.spw.listenstats.PluginState.pluginId))
@@ -102,27 +102,30 @@ object StatsNavigationHooks {
 
     private fun prepareOpen(host: Binding, restore: ForwardReturn? = null) {
         if (HostUiRuntime.current?.acceptingActions == false) return
-        cancelPendingOpen()
-        val ticket = preparationTicket
+        val ticket = OpenTicket()
+        if (!StatsHostState.dispatch(Event.RequestOpen(ticket, forwardReturn = restore != null))) return
         com.jethuit.spw.listenstats.data.StatsSnapshots.prepareOpen {
-            if (ticket == preparationTicket && registered && binding === host &&
-                (restore == null || (forwardReturn === restore && restore.matches()))) requestPreparedOpen(host, restore)
+            if (!registered || binding !== host || HostUiRuntime.current?.acceptingActions == false ||
+                (restore != null && (forwardReturn !== restore || !restore.matches()))) {
+                StatsHostState.dispatch(Event.OpenFailed(ticket))
+            } else if (StatsHostState.dispatch(Event.Prepared(ticket))) {
+                requestPreparedOpen(host, restore, ticket)
+            }
         }
     }
 
-    private fun requestPreparedOpen(host: Binding, restore: ForwardReturn? = null) {
+    private fun requestPreparedOpen(host: Binding, restore: ForwardReturn?, ticket: OpenTicket) {
         // A destination may already be preparing under the isolation layer.
         // Reverse the exit only after its leave guard accepts.
-        var request: OpenRequest? = null
         runCatching {
             val current = checkNotNull(host.currentRoute()) { "Host navigation history is empty" }
             val marker = copyHostRoute(current)
             cleanRequests()
             val key = RouteKey(marker, expired)
-            request = OpenRequest(host, key, restore).also { requests[key] = it; pending = it }
+            requests[key] = OpenRequest(host, key, restore, ticket)
             host.navigate(marker)
         }.onFailure {
-            if (pending === request) pending = null
+            StatsHostState.dispatch(Event.OpenFailed(ticket))
             PluginLog.error("requesting statistics page navigation failed", it)
             WorkshopApi.ui.toast("统计页面切换失败，请查看诊断日志", WorkshopApi.Ui.ToastType.Warning)
         }
@@ -157,8 +160,7 @@ object StatsNavigationHooks {
     ): AutoCloseable {
         val handles = HookHandles()
         registered = false
-        cancelPendingOpen()
-        clearForwardReturn()
+        StatsHostState.dispatch(Event.NavigatorChanged)
         try {
             // Close before the host's same-route early return as well as actual transitions.
             for (target in listOf(targets.navigate, targets.replace, targets.forward)) {
@@ -174,7 +176,7 @@ object StatsNavigationHooks {
                             if (host != null && call.thisObject === host.navigator) {
                                 val restore = forwardReturn
                                 if (restore != null && restore.host === host && restore.matches() &&
-                                    (!StatsHostState.visible || (StatsHostState.closing && StatsHostState.revealHostOnExit)) &&
+                                    StatsHostState.canRestoreForward &&
                                     !host.hostHandlesBack()) {
                                     call.setResult(null)
                                     PluginLog.info("Statistics forward restoration requested")
@@ -187,7 +189,7 @@ object StatsNavigationHooks {
                         }
                         // Observe ordinary navigation before another tool can defer it.
                         if (target != targets.navigate || requestOf(call.args.firstOrNull()) == null) {
-                            cancelPendingOpen()
+                            StatsHostState.dispatch(Event.CancelOpen)
                             val host = binding
                             val sameRoute = target == targets.navigate && host != null &&
                                 call.thisObject === host.navigator && call.args.firstOrNull() == host.currentRoute()
@@ -206,14 +208,16 @@ object StatsNavigationHooks {
                         val previous = forwardCalls.remove(call)
                         if (!call.isOriginalSkipped && call.throwable == null &&
                             (binding == null || call.thisObject === binding?.navigator)) {
-                            if (target != targets.forward) clearForwardReturn()
                             // Native forward may legitimately do nothing. It must not close the overlay.
                             val unchangedForward = target == targets.forward && (previous == null ||
                                 binding !== previous.host || (previous.host.currentRoute() === previous.route &&
                                 previous.host.hostHandlesBack() == previous.overlay &&
                                 sameHistory(previous.history, previous.host.forwardHistory())))
-                            if (StatsHostState.visible && !unchangedForward) {
-                                StatsHostState.requestNavigation(nativeTransition = !sameRoute)
+                            if (!unchangedForward) {
+                                StatsHostState.requestNavigation(
+                                    nativeTransition = !sameRoute,
+                                    preserveForward = target == targets.forward
+                                )
                             }
                         }
                     }
@@ -226,17 +230,16 @@ object StatsNavigationHooks {
                     val request = requestOf(call.args.firstOrNull()) ?: return
                     call.setResult(null)
                     if (registered && HostUiRuntime.current?.acceptingActions != false &&
-                        pending === request && binding === request.host &&
+                        binding === request.host &&
                         (request.restore == null || (forwardReturn === request.restore && request.restore.matches())) &&
                         call.thisObject === request.host.navigator && request.host.currentRoute() == request.route.get()) {
-                        pending = null
-                        StatsHostState.open()
+                        StatsHostState.dispatch(Event.LeaveGuardAccepted(request.ticket))
                     }
                 }
             })
             handles += addHook(targets.back.name, targets.back.parameters, object : MethodHook(100) {
                 override fun before(call: MethodHookParam) {
-                    cancelPendingOpen()
+                    StatsHostState.dispatch(Event.CancelOpen)
                     val host = binding
                     if (host != null && (call.thisObject !== host.navigator || host.hostHandlesBack())) return
                     if (StatsHostState.consumeBack()) {
@@ -251,7 +254,6 @@ object StatsNavigationHooks {
         }
         return AutoCloseable {
             registered = false
-            clearForwardReturn()
             val stateFailure = runCatching { StatsHostState.close() }.exceptionOrNull()
             try { handles.close() } catch (cleanup: Throwable) {
                 if (stateFailure == null) throw cleanup

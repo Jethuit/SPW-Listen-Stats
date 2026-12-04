@@ -1,6 +1,7 @@
 package com.jethuit.spw.listenstats.data
 
 import com.jethuit.spw.listenstats.PluginLog
+import com.jethuit.spw.listenstats.PluginSession
 import com.jethuit.spw.listenstats.PluginState
 import com.xuncorp.spw.workshop.api.PluginPermission
 import com.xuncorp.spw.workshop.api.WorkshopApi
@@ -8,12 +9,17 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.zone.ZoneRulesProvider
 
 object StatsStore {
     private const val MAX_INCREMENTAL_TRACKS = 8
 
-    @Volatile
-    private var databasePath: Path? = null
+    private class SessionCache(val pluginPath: String?, @Volatile var databasePath: Path?) {
+        val lock = Any()
+        var merge: MergeCache? = null
+    }
+
+    @Volatile private var current = SessionCache(null, null)
 
     /**
      * Lazily built per-track indexes supporting O(track-events) incremental refreshes while
@@ -35,22 +41,28 @@ object StatsStore {
         val zone: ZoneId,
         val sourceId: String,
         val visibility: TrackVisibility.Snapshot,
+        val fingerprints: TrackFingerprintIndex.Snapshot?,
         val preLegacyData: StatsData,
         val visibleLegacy: LegacyTotals,
         val data: StatsData,
         var trackIndex: TrackIndex? = null
     )
 
-    private val cacheLock = Any()
-    private var mergeCache: MergeCache? = null
-
     fun initialize(pluginPath: String?) {
-        databasePath = resolveDatabasePath(pluginPath)
-        synchronized(cacheLock) { mergeCache = null }
+        val databasePath = resolveDatabasePath(pluginPath)
+        current = SessionCache(pluginPath, databasePath)
         PluginLog.info("listening database path: $databasePath")
     }
 
-    fun load(): StatsData = PerformanceProbe.measure("StatsStore.load") { loadInternal() }
+    fun load(): StatsData = load(PluginSession.current?.fingerprints?.current)
+
+    internal fun load(fingerprints: TrackFingerprintIndex.Snapshot?): StatsData =
+        PerformanceProbe.measure("StatsStore.load") { loadInternal(current, fingerprints) }
+
+    internal fun hostPath(): Path? = hostPath(current)
+
+    private fun hostPath(session: SessionCache): Path? = session.databasePath?.takeIf { Files.isRegularFile(it) }
+        ?: resolveDatabasePath(session.pluginPath ?: PluginState.pluginPath)
 
     fun hasLibraryAccess(): Boolean = runCatching {
         WorkshopApi.manager.isPermissionGranted(PluginPermission.LIBRARY_READ)
@@ -58,94 +70,154 @@ object StatsStore {
 
     fun accessDenied(): StatsData = StatsData.empty(error = "请先授权曲库读取权限").copy(libraryAccessDenied = true)
 
-    private fun loadInternal(): StatsData {
+    private fun loadInternal(session: SessionCache, fingerprints: TrackFingerprintIndex.Snapshot?): StatsData {
         if (!hasLibraryAccess()) {
-            synchronized(cacheLock) { mergeCache = null }
+            synchronized(session.lock) { session.merge = null }
             return accessDenied()
         }
-        val path = databasePath?.takeIf { Files.isRegularFile(it) }
-            ?: resolveDatabasePath(PluginState.pluginPath)
+        val path = hostPath(session)
         if (path == null) {
-            synchronized(cacheLock) { mergeCache = null }
+            synchronized(session.lock) { session.merge = null }
             return StatsData.empty(error = "无法定位播放器数据目录")
         }
-        databasePath = path
+        session.databasePath = path
         val host = HostDatabase.load(path, aggregate = false)
         val backupRevision = BackupService.revision()
         val liveRevision = LiveStore.revision()
         val visibility = TrackVisibility.Snapshot()
         val zone = ZoneId.systemDefault()
-        val cached = synchronized(cacheLock) { mergeCache }
+        val cached = synchronized(session.lock) { session.merge }
+        val sameFingerprintIndex = cached?.fingerprints?.token == fingerprints?.token &&
+            (cached?.fingerprints?.filesUnchanged() ?: true)
 
         if (cached != null && cached.host === host && cached.backupRevision == backupRevision &&
-            cached.liveRevision == liveRevision && cached.zone == zone && visibility.matches(cached.visibility)) {
+            cached.liveRevision == liveRevision && cached.zone == zone && sameFingerprintIndex &&
+            visibility.matches(cached.visibility)) {
             return cached.data
         }
 
         return try {
             val start = StatisticsStart.read()
             val sourceId = DataFiles.sourceId()
-            val warning = LiveStore.storageError()?.let { "$it。可从更多操作导出当前统计。" }
-
+            val bridge = fingerprints?.let { TrackIdentityBridge(it, sourceId, visibility::isVisible) }
             // Fast incremental path when only a small set of live tracks changed during playback.
             if (cached != null && cached.host === host && cached.backupRevision == backupRevision &&
                 cached.statisticsStart == start && cached.zone == zone && cached.sourceId == sourceId &&
-                visibility.matches(cached.visibility)) {
+                sameFingerprintIndex && cached.preLegacyData.bridgedTrackIds.isEmpty() && visibility.matches(cached.visibility)) {
                 val changedTracks = LiveStore.changedTracksSince(cached.liveRevision)
-                if (changedTracks != null && changedTracks.size <= MAX_INCREMENTAL_TRACKS) {
+                if (changedTracks != null && changedTracks.size <= MAX_INCREMENTAL_TRACKS &&
+                    (fingerprints == null || changedTracks.all { it in fingerprints.catalogIds })) {
                     val incremental = PerformanceProbe.measure("StatsStore.incrementalMerge") {
-                        applyIncrementalUpdate(cached, changedTracks, host, backupRevision, liveRevision, visibility, warning)
+                        applyIncrementalUpdate(cached, changedTracks, host, backupRevision, liveRevision, visibility, fingerprints)
                     }
                     if (incremental != null) {
-                        synchronized(cacheLock) { mergeCache = incremental }
+                        synchronized(session.lock) { session.merge = incremental }
                         return incremental.data
                     }
                 }
             }
 
             val base = if (start == 0L) host else host.copy(statisticsStart = start)
+            val directory = DataFiles.directory()
+            val rollupKey = if (cached == null || cached.host !== host || cached.backupRevision != backupRevision ||
+                cached.zone != zone || cached.sourceId != sourceId || !sameFingerprintIndex ||
+                !visibility.matches(cached.visibility)) {
+                tryRollup("checking rollup inputs") {
+                    val digest = HostDatabase.snapshotDigest(path, host) ?: return@tryRollup null
+                    if (!LiveStore.canUseRollup(liveRevision) || !BackupService.prepareRollupInputs(backupRevision)) {
+                        return@tryRollup null
+                    }
+                    val epoch = LocalStatsDb.rollupEpoch(directory) ?: return@tryRollup null
+                    val zoneVersion = if (zone.rules.isFixedOffset) zone.rules.getOffset(java.time.Instant.EPOCH).id
+                    else ZoneRulesProvider.getVersions(zone.id).lastKey()
+                    StatisticsRollups.Key(digest, epoch, sourceId, "${zone.id}/$zoneVersion", start, fingerprints?.token)
+                }
+            } else null
+            if (rollupKey != null) {
+                val rollupVisibility = TrackVisibility.Snapshot()
+                val restored = tryRollup("reading rollup") {
+                    LocalStatsDb.readRollup(directory, rollupKey)?.takeIf { (snapshot, _) ->
+                        rollupVisibility.matches(snapshot.visibility) && LiveStore.canUseRollup(liveRevision) &&
+                            BackupService.revision() == backupRevision
+                    }
+                }
+                if (restored != null) {
+                    val (snapshot, legacy) = restored
+                    val preLegacy = snapshot.restore(base, rollupVisibility)
+                    val result = publishFullMerge(session, host, backupRevision, liveRevision, zone, sourceId,
+                        rollupVisibility, fingerprints, preLegacy, visibleLegacy(legacy, start, rollupVisibility))
+                    PerformanceProbe.mark("StatsStore.persistedRollupHit")
+                    return result
+                }
+            }
             val bundle = try {
                 BackupService.importedBundle()
             } catch (failure: Exception) {
                 PluginLog.error("reading imported backup failed", failure)
-                val degraded = LiveStore.merge(base, trackVisible = visibility::isVisible).copy(
+                val degraded = LiveStore.mergeWithRevision(base, importedEvents = emptyList(), trackVisible = visibility::isVisible,
+                    liveRevision = liveRevision, zone = zone, bridge = bridge, fingerprints = fingerprints).data.copy(
                     error = listOfNotNull(base.error, "备份读取失败，原文件已保留：${failure.message}").joinToString("；"),
-                    storageWarning = warning,
+                    storageWarning = storageWarning(),
                     importedRevision = backupRevision
                 )
-                synchronized(cacheLock) { mergeCache = null }
+                synchronized(session.lock) { session.merge = null }
                 return degraded
             }
-            val legacy = bundle.legacy.since(base.statisticsStart)
-            val visibleLegacyTracks = legacy.tracks.filterValues(visibility::isVisible)
-            val visibleLegacy = legacy.copy(
-                tracks = visibleLegacyTracks,
-                counts = legacy.counts.filterKeys { it in visibleLegacyTracks }
+            val legacy = visibleLegacy(bundle.legacy, start, visibility)
+            val (preLegacy, mergedLiveRevision) = LiveStore.mergeWithRevision(
+                base, bundle.events, visibility::isVisible, liveRevision, zone, bridge, fingerprints
             )
-            val preLegacy = LiveStore.merge(base, bundle.events, visibility::isVisible)
-            val merged = BackupCodec.applyLegacy(preLegacy, visibleLegacy)
-            val result = merged.copy(storageWarning = warning, importedRevision = backupRevision)
-            synchronized(cacheLock) {
-                mergeCache = if (result.error == null) {
-                    MergeCache(
-                        host = host,
-                        backupRevision = backupRevision,
-                        liveRevision = liveRevision,
-                        statisticsStart = start,
-                        zone = zone,
-                        sourceId = sourceId,
-                        visibility = visibility,
-                        preLegacyData = preLegacy,
-                        visibleLegacy = visibleLegacy,
-                        data = result
-                    )
-                } else null
+            val result = publishFullMerge(session, host, backupRevision, mergedLiveRevision, zone, sourceId,
+                visibility, fingerprints, preLegacy, legacy)
+            if (current === session && rollupKey != null && result.error == null && mergedLiveRevision == liveRevision &&
+                bridge?.hasFileEvidence != true && LiveStore.canUseRollup(liveRevision) && BackupService.revision() == backupRevision) {
+                tryRollup("writing rollup") {
+                    LocalStatsDb.writeRollup(directory, rollupKey, StatisticsRollups.capture(preLegacy, visibility))
+                }
             }
             result
         } catch (failure: Exception) {
             PluginLog.error("loading statistics failed", failure)
             StatsData.empty(error = "统计数据读取失败：${failure.message}", databaseFound = host.databaseFound)
         }
+    }
+
+    private fun <T> tryRollup(action: String, operation: () -> T): T? = try {
+        operation()
+    } catch (failure: Exception) {
+        PluginLog.error(action, failure)
+        null
+    }
+
+    private fun visibleLegacy(legacy: LegacyTotals, start: Long, visibility: TrackVisibility.Snapshot): LegacyTotals {
+        val clipped = legacy.since(start)
+        val tracks = clipped.tracks.filterValues(visibility::isVisible)
+        return clipped.copy(tracks = tracks, counts = clipped.counts.filterKeys { it in tracks })
+    }
+
+    private fun storageWarning(): String? = LiveStore.storageError()?.let { "$it。可从更多操作导出当前统计。" }
+
+    private fun publishFullMerge(
+        session: SessionCache,
+        host: StatsData,
+        backupRevision: Long,
+        liveRevision: Long,
+        zone: ZoneId,
+        sourceId: String,
+        visibility: TrackVisibility.Snapshot,
+        fingerprints: TrackFingerprintIndex.Snapshot?,
+        preLegacy: StatsData,
+        legacy: LegacyTotals
+    ): StatsData {
+        val merged = BackupCodec.applyLegacy(preLegacy, legacy)
+        val result = merged.copy(storageWarning = storageWarning(), importedRevision = backupRevision)
+        synchronized(session.lock) {
+            session.merge = if (result.error == null) {
+                MergeCache(host, backupRevision, liveRevision, preLegacy.statisticsStart, zone, sourceId,
+                    visibility, fingerprints, preLegacy, legacy, result)
+            } else null
+        }
+        return result
     }
 
     private fun applyIncrementalUpdate(
@@ -155,10 +227,10 @@ object StatsStore {
         backupRevision: Long,
         liveRevision: Long,
         visibility: TrackVisibility.Snapshot,
-        warning: String?
+        fingerprints: TrackFingerprintIndex.Snapshot?
     ): MergeCache? {
         if (changedTracks.isEmpty()) {
-            val updated = cached.data.copy(storageWarning = warning, importedRevision = backupRevision)
+            val updated = cached.data.copy(storageWarning = storageWarning(), importedRevision = backupRevision)
             return MergeCache(
                 host = cached.host,
                 backupRevision = backupRevision,
@@ -167,6 +239,7 @@ object StatsStore {
                 zone = cached.zone,
                 sourceId = cached.sourceId,
                 visibility = visibility,
+                fingerprints = cached.fingerprints,
                 preLegacyData = cached.preLegacyData,
                 visibleLegacy = cached.visibleLegacy,
                 data = updated,
@@ -191,6 +264,7 @@ object StatsStore {
         val missingHostTrackIds = prev.missingHostTrackIds.toMutableSet()
         val updatedEventsByTrack = HashMap(index.eventsByTrack)
         val replacedOldEvents = HashMap<String, List<ListeningEvent>>(changedTracks.size)
+        var mergedLiveRevision = liveRevision
 
         for (trackId in changedTracks) {
             val hostTrack = host.tracks[trackId]
@@ -217,7 +291,10 @@ object StatsStore {
                 }
             }
 
-            val match = LiveStore.matchAndBuildTrackLiveEvents(trackId, hostListensForTrack, sourceId, visibility::isVisible)
+            val match = LiveStore.matchAndBuildTrackLiveEvents(
+                trackId, hostListensForTrack, sourceId, visibility::isVisible, mergedLiveRevision, fingerprints
+            )
+            mergedLiveRevision = match.liveRevision
             val rawImportedForTrack = index.importedByTrack[trackId].orEmpty()
             // Guard against an imported event from another track referencing a live/host alias of this track.
             for (liveEvent in match.liveEvents) {
@@ -290,7 +367,7 @@ object StatsStore {
             trackDurations = trackDurations
         )
         val merged = BackupCodec.applyLegacy(updatedPreLegacy, cached.visibleLegacy)
-        val result = merged.copy(storageWarning = warning, importedRevision = backupRevision)
+        val result = merged.copy(storageWarning = storageWarning(), importedRevision = backupRevision)
         val nextIndex = TrackIndex(
             hostListensByTrack = index.hostListensByTrack,
             eventsByTrack = updatedEventsByTrack,
@@ -301,11 +378,12 @@ object StatsStore {
         return MergeCache(
             host = host,
             backupRevision = backupRevision,
-            liveRevision = liveRevision,
+            liveRevision = mergedLiveRevision,
             statisticsStart = start,
             zone = zone,
             sourceId = sourceId,
             visibility = visibility,
+            fingerprints = cached.fingerprints,
             preLegacyData = updatedPreLegacy,
             visibleLegacy = cached.visibleLegacy,
             data = result,
@@ -425,7 +503,7 @@ object StatsStore {
         return result
     }
 
-    fun diagnosticPath(): String = databasePath?.toString() ?: "unresolved"
+    fun diagnosticPath(): String = current.databasePath?.toString() ?: "unresolved"
 
     fun diagnosticCandidates(): String = databaseCandidates(PluginState.pluginPath).joinToString("; ") { path ->
         "$path (file=${Files.isRegularFile(path)}, readable=${Files.isReadable(path)})"

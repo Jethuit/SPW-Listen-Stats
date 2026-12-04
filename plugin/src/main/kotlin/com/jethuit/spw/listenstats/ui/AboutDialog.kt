@@ -3,22 +3,20 @@
 package com.jethuit.spw.listenstats.ui
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -39,12 +37,11 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
-import androidx.compose.ui.input.pointer.PointerEventType
-import androidx.compose.ui.input.pointer.onPointerEvent
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.jethuit.spw.listenstats.PluginLog
 import com.jethuit.spw.listenstats.PluginState
 import com.jethuit.spw.listenstats.Prefs
@@ -74,7 +71,8 @@ private val ProjectLinks = listOf(
 @Composable
 fun AboutButton(onClick: () -> Unit) {
     val colors = LocalStatsColors.current
-    val update by Updates.notice.collectAsState()
+    val updates = remember { Updates.current }
+    val update by updates.notice.collectAsState()
     Box(Modifier.size(40.dp)) {
         BasicButton(
             onClick = onClick,
@@ -102,7 +100,8 @@ fun AboutDialog(onClose: () -> Unit) {
     var saving by remember { mutableStateOf(false) }
     var openingLink by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    val update by Updates.notice.collectAsState()
+    val updates = remember { Updates.current }
+    val update by updates.notice.collectAsState()
 
     fun openLink(url: String) {
         if (openingLink) return
@@ -125,26 +124,32 @@ fun AboutDialog(onClose: () -> Unit) {
         if (storeEdition == null) error = "设置读取失败，请关闭后重试。"
     }
 
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        val dialogWidth = minOf(480.dp, (maxWidth - 32.dp).coerceAtLeast(0.dp))
-        val dialogHeight = (maxHeight - 32.dp).coerceAtLeast(0.dp)
-        // A clickable Surface adds a hover state layer over the entire dimmed area.
-        Surface(modifier = Modifier.fillMaxSize()
-            .focusProperties { canFocus = false }
-            .pointerInput(onClose) { detectTapGestures { onClose() } },
-            color = Color.Black.copy(alpha = 0.28f)) {}
-        Box(Modifier.fillMaxSize().onPreviewKeyEvent { event ->
-            if (event.type == KeyEventType.KeyDown && event.key == Key.Escape) {
-                onClose(); true
-            } else false
-        }, contentAlignment = Alignment.Center) {
-            Box(Modifier.width(dialogWidth).heightIn(max = dialogHeight)
-                .focusProperties { canFocus = false; onExit = { cancelFocusChange() } }.focusTarget()) {
-                Surface(modifier = Modifier.matchParentSize(), color = colors.background,
-                    shape = AppShape(14.dp), border = BorderStroke(1.dp, SolidColor(colors.line))) {}
-                Box(Modifier.matchParentSize().onPointerEvent(PointerEventType.Press) { event ->
-                    event.changes.forEach { it.consume() }
-                })
+    Dialog(
+        onDismissRequest = onClose,
+        properties = DialogProperties(
+            dismissOnBackPress = true,
+            dismissOnClickOutside = true,
+            usePlatformDefaultWidth = false
+        )
+    ) {
+        CompositionLocalProvider(LocalStatsGlassSource provides null) {
+            Surface(
+                modifier = Modifier
+                    .padding(16.dp)
+                    .widthIn(max = 480.dp)
+                    .fillMaxWidth()
+                    .onPreviewKeyEvent { event ->
+                        if (event.type == KeyEventType.KeyDown && event.key == Key.Escape) {
+                            onClose(); true
+                        } else false
+                    }
+                    .focusProperties { canFocus = false; onExit = { cancelFocusChange() } }
+                    .focusTarget(),
+                color = colors.background,
+                shape = AppShape(14.dp),
+                border = BorderStroke(1.dp, SolidColor(colors.line)),
+                shadowElevation = 16.dp
+            ) {
                 Column(Modifier.verticalScroll(rememberScrollState()).padding(20.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -192,7 +197,7 @@ fun AboutDialog(onClose: () -> Unit) {
                                         }
                                         if (saved) {
                                             storeEdition = requested
-                                            Updates.preferenceChanged(requested)
+                                            updates.preferenceChanged(requested)
                                         } else error = "设置保存失败，请重试。"
                                         saving = false
                                     }
@@ -228,7 +233,7 @@ fun AboutDialog(onClose: () -> Unit) {
                     error?.let { StatsText(it, style = AppType.tiny.copy(color = colors.danger)) }
                     Row(Modifier.fillMaxWidth().padding(top = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        BasicButton(onClick = Updates::checkManually, enabled = !update.checking,
+                        BasicButton(onClick = updates::checkManually, enabled = !update.checking,
                             size = ControlSize.Regular,
                             colors = ButtonColors(colors.controlBackground, colors.text,
                                 colors.controlBackground, colors.muted)) {

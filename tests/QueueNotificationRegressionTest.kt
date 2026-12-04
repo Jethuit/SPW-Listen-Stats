@@ -1,5 +1,8 @@
 @file:OptIn(com.xuncorp.spw.workshop.api.UnstableSpwWorkshopApi::class)
 
+import com.jethuit.spw.listenstats.ui.HostBytecodeIndex
+import com.jethuit.spw.listenstats.ui.HostUiBridge
+import com.jethuit.spw.listenstats.ui.HostUiDiscovery
 import com.jethuit.spw.listenstats.ui.QueueNotificationHooks
 import com.xuncorp.spw.workshop.api.hook.MethodHook
 import com.xuncorp.spw.workshop.api.hook.MethodHookParam
@@ -30,7 +33,13 @@ private class QueueHookCall(override val method: Method, override val thisObject
 }
 
 fun main() = runBlocking {
-    val actual = QueueNotificationHooks.prepare(QueueHookCall::class.java.classLoader)
+    val loader = QueueHookCall::class.java.classLoader
+    val controller = Class.forName("com.xuncorp.voxzen.service.PlaybackController", false, loader)
+    val source = HostBytecodeIndex.source(controller)
+    val targetsFromHost = HostUiDiscovery.discover(HostBytecodeIndex.read(source))
+    val actual = checkNotNull(HostUiBridge(targetsFromHost, loader).queueNotifications) {
+        targetsFromHost.queueNotificationWarning ?: "Queue signature preparation failed"
+    }
     check(actual.coroutine.name == "invokeSuspend")
     check(actual.items.type.componentType.name == "com.xuncorp.pisces.PiscesMediaItem")
     check(actual.success.parameterTypes.toList() == listOf(String::class.java))

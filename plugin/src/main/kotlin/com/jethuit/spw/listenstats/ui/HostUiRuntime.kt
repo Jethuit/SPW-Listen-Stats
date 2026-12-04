@@ -52,7 +52,26 @@ class HostUiBridge(val targets: HostUiTargets, private val loader: ClassLoader,
     private val player = field(targets.navigation.player)
     private val expanded = method(targets.navigation.expanded)
     private val dialog = method(targets.navigation.dialog).also { check(Modifier.isStatic(it.modifiers)) }
-    internal val queueNotifications = optional("queue notification") { QueueNotificationHooks.prepare(loader) }
+    internal val queueNotifications = targets.queueNotification?.let { key -> optional("queue notification") {
+        val coroutine = method(key.coroutine)
+        val items = field(key.items)
+        val success = method(key.success)
+        check(coroutine.name == "invokeSuspend" && !Modifier.isStatic(coroutine.modifiers) &&
+            coroutine.parameterTypes.toList() == listOf(Any::class.java) && coroutine.returnType == Any::class.java &&
+            coroutine.declaringClass.superclass?.name == "kotlin.coroutines.jvm.internal.SuspendLambda") {
+            "Queue coroutine signature changed"
+        }
+        check(items.declaringClass == coroutine.declaringClass && !Modifier.isStatic(items.modifiers) &&
+            items.type.componentType?.name == "com.xuncorp.pisces.PiscesMediaItem") {
+            "Queue coroutine items signature changed"
+        }
+        check(Modifier.isStatic(success.modifiers) && success.returnType == Void.TYPE &&
+            success.parameterTypes.toList() == listOf(String::class.java)) {
+            "Queue success signature changed"
+        }
+        QueueNotificationHooks.Targets(coroutine, items, success)
+    } }
+    @Volatile internal var queueRegistrationFailure: String? = null
     init {
         method(targets.page.target)
         Class.forName(targets.page.callerClass, false, loader)

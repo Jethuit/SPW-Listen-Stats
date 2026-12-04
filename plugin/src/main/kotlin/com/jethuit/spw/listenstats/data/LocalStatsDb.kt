@@ -26,7 +26,8 @@ internal object LocalStatsDb {
     const val META_SOURCE_ID = "source_id"
     const val META_MIGRATED_LIVE_JSON = "migrated_live_json"
     const val META_MIGRATED_IMPORTED_SIG = "migrated_imported_sig"
-    private const val SCHEMA_VERSION = 1
+    private const val SCHEMA_VERSION = 3
+    private const val ROLLUP_EPOCH = "rollup_inputs_epoch"
 
     private val lock = Any()
     private var activePath: Path? = null
@@ -139,6 +140,12 @@ internal object LocalStatsDb {
                     "CREATE INDEX IF NOT EXISTS idx_live_sessions_open ON live_sessions(finalized, track_id, start_time_ms)"
                 )
                 statement.executeUpdate(
+                    "CREATE INDEX IF NOT EXISTS idx_live_sessions_track ON live_sessions(track_id, seq)"
+                )
+                statement.executeUpdate(
+                    "CREATE INDEX IF NOT EXISTS idx_live_sessions_rejected ON live_sessions(seq) WHERE rejected_host_ids <> '[]'"
+                )
+                statement.executeUpdate(
                     """
                     CREATE TABLE IF NOT EXISTS import_batches (
                         batch_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -199,14 +206,88 @@ internal object LocalStatsDb {
                     )
                     """.trimIndent()
                 )
+                StatisticsRollups.createTables(statement)
+                statement.executeUpdate(
+                    """
+                    CREATE TABLE IF NOT EXISTS track_fingerprints (
+                        path TEXT PRIMARY KEY,
+                        mtime_ms INTEGER NOT NULL,
+                        file_size INTEGER NOT NULL,
+                        audio_fingerprint TEXT,
+                        file_identity TEXT NOT NULL
+                    ) WITHOUT ROWID
+                    """.trimIndent()
+                )
                 statement.executeUpdate("PRAGMA user_version = $SCHEMA_VERSION")
             }
+            advanceRollupEpoch(connection)
             connection.commit()
         } catch (failure: Throwable) {
             runCatching { connection.rollback() }
             throw failure
         } finally {
             connection.autoCommit = true
+        }
+    }
+
+    data class TrackFingerprint(
+        val path: String,
+        val mtimeMs: Long,
+        val size: Long,
+        val fingerprint: String?,
+        val fileIdentity: String = ""
+    )
+
+    fun readTrackFingerprints(directory: Path): Map<String, TrackFingerprint> {
+        if (!Files.isRegularFile(databasePath(directory))) return emptyMap()
+        return withConnection(directory) { connection ->
+            val result = HashMap<String, TrackFingerprint>()
+            connection.createStatement().use { statement ->
+                statement.executeQuery(
+                    "SELECT path, mtime_ms, file_size, audio_fingerprint, file_identity FROM track_fingerprints"
+                )
+                    .use { rows ->
+                        while (rows.next()) {
+                            val path = rows.getString(1)
+                            val fingerprint = rows.getString(4)?.takeIf(AudioFingerprint::isSupported)
+                            result[path] = TrackFingerprint(path, rows.getLong(2), rows.getLong(3), fingerprint, rows.getString(5))
+                        }
+                    }
+            }
+            result
+        }
+    }
+
+    fun upsertTrackFingerprints(directory: Path, entries: Collection<TrackFingerprint>) {
+        if (entries.isEmpty()) return
+        withConnection(directory) { connection ->
+            connection.autoCommit = false
+            try {
+                connection.prepareStatement(
+                    """
+                    INSERT INTO track_fingerprints (path, mtime_ms, file_size, audio_fingerprint, file_identity)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(path) DO UPDATE SET mtime_ms = excluded.mtime_ms, file_size = excluded.file_size,
+                        audio_fingerprint = excluded.audio_fingerprint, file_identity = excluded.file_identity
+                    """.trimIndent()
+                ).use { statement ->
+                    for (entry in entries) {
+                        statement.setString(1, Path.of(entry.path).toAbsolutePath().normalize().toString())
+                        statement.setLong(2, entry.mtimeMs)
+                        statement.setLong(3, entry.size)
+                        statement.setNullableString(4, entry.fingerprint?.takeIf(AudioFingerprint::isSupported))
+                        statement.setString(5, entry.fileIdentity)
+                        statement.addBatch()
+                    }
+                    statement.executeBatch()
+                }
+                connection.commit()
+            } catch (failure: Throwable) {
+                runCatching { connection.rollback() }
+                throw failure
+            } finally {
+                connection.autoCommit = true
+            }
         }
     }
 
@@ -230,6 +311,45 @@ internal object LocalStatsDb {
             statement.executeUpdate()
         }
     }
+
+    private fun advanceRollupEpoch(connection: Connection) {
+        writeMetaLocked(connection, ROLLUP_EPOCH, UUID.randomUUID().toString())
+    }
+
+    fun rollupEpoch(directory: Path): String? = withConnection(directory, ::rollupEpoch)
+
+    private fun rollupEpoch(connection: Connection): String? =
+        readMetaLocked(connection, ROLLUP_EPOCH)
+
+    fun readRollup(directory: Path, key: StatisticsRollups.Key): Pair<StatisticsRollups.Snapshot, LegacyTotals>? =
+        withConnection(directory) { connection ->
+            connection.autoCommit = false
+            try {
+                val snapshot = if (rollupEpoch(connection) == key.epoch) StatisticsRollups.read(connection, key) else null
+                val result = snapshot?.let { it to readLegacyLocked(connection) }
+                connection.commit()
+                result
+            } catch (failure: Throwable) {
+                runCatching { connection.rollback() }
+                throw failure
+            } finally {
+                connection.autoCommit = true
+            }
+        }
+
+    fun writeRollup(directory: Path, key: StatisticsRollups.Key, snapshot: StatisticsRollups.Snapshot) =
+        withConnection(directory) { connection ->
+            connection.autoCommit = false
+            try {
+                if (rollupEpoch(connection) == key.epoch) StatisticsRollups.write(connection, key, snapshot)
+                connection.commit()
+            } catch (failure: Throwable) {
+                runCatching { connection.rollback() }
+                throw failure
+            } finally {
+                connection.autoCommit = true
+            }
+        }
 
     /**
      * Read-only recovery of local source UUID from an already existing database.
@@ -262,24 +382,59 @@ internal object LocalStatsDb {
     fun isLiveJsonMigrated(directory: Path): Boolean =
         readMeta(directory, META_MIGRATED_LIVE_JSON) == "1"
 
-    data class LoadedLiveSessions(
-        val sessions: List<LiveSession>,
-        val repairedIds: Set<String>
+    data class LiveRow(
+        val seq: Int,
+        val session: LiveSession,
+        val repaired: Boolean = false,
+        val rowId: Long = Long.MAX_VALUE
     )
 
-    fun loadLiveSessions(directory: Path): LoadedLiveSessions = withConnection(directory) { connection ->
-        val result = ArrayList<LiveSession>()
-        val repairedIds = LinkedHashSet<String>()
+    enum class LiveRows(val where: String) {
+        All(""),
+        ById("WHERE id = ?"),
+        ByTrack("WHERE track_id = ?"),
+        Open("WHERE finalized = 0"),
+        Rejected("WHERE rejected_host_ids <> '[]'")
+    }
+
+    fun nextLiveSequence(directory: Path): Int = withConnection(directory) { connection ->
+        connection.createStatement().use { statement ->
+            statement.executeQuery("SELECT COALESCE(MAX(seq), -1) FROM live_sessions").use { rows ->
+                check(rows.next())
+                Math.toIntExact(rows.getLong(1) + 1)
+            }
+        }
+    }
+
+    fun countLiveSessionsBefore(directory: Path, sequence: Int): Int = withConnection(directory) { connection ->
+        connection.prepareStatement("SELECT COUNT(*) FROM live_sessions WHERE seq < ?").use { statement ->
+            statement.setInt(1, sequence)
+            statement.executeQuery().use { rows ->
+                check(rows.next())
+                rows.getInt(1)
+            }
+        }
+    }
+
+    fun readLiveSessions(
+        directory: Path,
+        selection: LiveRows,
+        value: String? = null
+    ): List<LiveRow> = withConnection(directory) { connection ->
+        PerformanceProbe.mark("LocalStatsDb.readLiveSessions.${selection.name}")
+        val result = ArrayList<LiveRow>()
         val sql = """
             SELECT id, track_id, start_time_ms, duration_ms, title, artist, album, album_artist,
                    track_duration_ms, finalized, approximate, host_id, host_aliases,
                    first_position_ms, last_position_ms, lifecycle_id, rejected_host_ids,
-                   observed_origin_ms, path, spans_json
+                   observed_origin_ms, path, spans_json, seq, rowid, audio_fingerprint
             FROM live_sessions
-            ORDER BY seq ASC
+            ${selection.where}
+            ORDER BY seq ASC, rowid ASC
         """.trimIndent()
-        connection.createStatement().use { statement ->
-            statement.executeQuery(sql).use { rows ->
+        connection.prepareStatement(sql).use { statement ->
+            if (value != null) statement.setString(1, value)
+            statement.executeQuery().use { rows ->
                 while (rows.next()) {
                     val spans = decodeSpans(rows.getString(20)).toMutableList()
                     val durationMs = rows.getLong(4)
@@ -293,10 +448,8 @@ internal object LocalStatsDb {
                             repaired = true
                         }
                     }
-                    val id = rows.getString(1)
-                    if (repaired) repairedIds.add(id)
-                    result += LiveSession(
-                        id = id,
+                    val session = LiveSession(
+                        id = rows.getString(1),
                         trackId = rows.getString(2),
                         startTimeMs = rows.getLong(3),
                         durationMs = durationMs,
@@ -315,12 +468,14 @@ internal object LocalStatsDb {
                         lifecycleId = rows.getString(16),
                         rejectedHostIds = decodeStringSet(rows.getString(17)),
                         observedOriginMs = rows.getNullableLong(18),
-                        path = rows.getString(19)
+                        path = rows.getString(19),
+                        audioFingerprint = rows.getString(23)?.takeIf(AudioFingerprint::isSupported)
                     )
+                    result += LiveRow(rows.getInt(21), session, repaired, rows.getLong(22))
                 }
             }
         }
-        LoadedLiveSessions(result, repairedIds)
+        result
     }
 
     fun upsertLiveSessions(directory: Path, sourceId: String, entries: List<Pair<Int, LiveSession>>) {
@@ -330,6 +485,7 @@ internal object LocalStatsDb {
                 writeMetaLocked(connection, META_SOURCE_ID, sourceId)
                 if (entries.isNotEmpty()) {
                     upsertLiveSessionsLocked(connection, entries)
+                    advanceRollupEpoch(connection)
                 }
                 connection.commit()
             } catch (failure: Throwable) {
@@ -350,6 +506,7 @@ internal object LocalStatsDb {
                     upsertLiveSessionsLocked(connection, sessions.mapIndexed { index, session -> index to session })
                 }
                 writeMetaLocked(connection, META_MIGRATED_LIVE_JSON, "1")
+                advanceRollupEpoch(connection)
                 connection.commit()
             } catch (failure: Throwable) {
                 runCatching { connection.rollback() }
@@ -366,8 +523,8 @@ internal object LocalStatsDb {
                 id, seq, track_id, start_time_ms, duration_ms, title, artist, album, album_artist,
                 track_duration_ms, finalized, approximate, host_id, host_aliases,
                 first_position_ms, last_position_ms, lifecycle_id, rejected_host_ids,
-                observed_origin_ms, path, spans_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                observed_origin_ms, path, spans_json, audio_fingerprint
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """.trimIndent()
         connection.prepareStatement(sql).use { statement ->
             var pendingBatch = 0
@@ -393,6 +550,7 @@ internal object LocalStatsDb {
                 statement.setNullableLong(19, session.observedOriginMs)
                 statement.setString(20, session.path)
                 statement.setString(21, encodeSpans(session.recordedSpans()))
+                statement.setNullableString(22, session.audioFingerprint?.takeIf(AudioFingerprint::isSupported))
                 statement.addBatch()
                 if (++pendingBatch >= 1_000) {
                     statement.executeBatch()
@@ -416,7 +574,7 @@ internal object LocalStatsDb {
         val events = ArrayList<ListeningEvent>()
         val eventSql = """
             SELECT event_id, library_id, track_id, title, artist, album, album_artist,
-                   track_duration_ms, path, approximate, aliases_json, spans_json, precise_spans_json
+                   track_duration_ms, path, approximate, aliases_json, spans_json, precise_spans_json, audio_fingerprint
             FROM imported_events
             ORDER BY batch_id ASC, seq ASC
         """.trimIndent()
@@ -440,12 +598,17 @@ internal object LocalStatsDb {
                         aliases = decodeStringSet(rows.getString(11)),
                         approximate = rows.getInt(10) != 0,
                         libraryId = rows.getString(2),
-                        preciseSpans = preciseJson?.let(::decodeSpans)
+                        preciseSpans = preciseJson?.let(::decodeSpans),
+                        audioFingerprint = rows.getString(14)?.takeIf(AudioFingerprint::isSupported)
                     )
                 }
             }
         }
 
+        BackupBundle(events, readLegacyLocked(connection))
+    }
+
+    private fun readLegacyLocked(connection: Connection): LegacyTotals {
         val hours = linkedMapOf<LocalDate, LongArray>()
         connection.createStatement().use { statement ->
             statement.executeQuery(
@@ -487,7 +650,7 @@ internal object LocalStatsDb {
                 }
             }
         }
-        BackupBundle(events, LegacyTotals(hours, tracks, counts))
+        return LegacyTotals(hours, tracks, counts)
     }
 
     fun appendImportBatch(
@@ -500,6 +663,7 @@ internal object LocalStatsDb {
         connection.autoCommit = false
         try {
             val batchId = insertImportBatchLocked(connection, sourceName, events, legacy, importedAt)
+            advanceRollupEpoch(connection)
             connection.commit()
             batchId
         } catch (failure: Throwable) {
@@ -525,6 +689,7 @@ internal object LocalStatsDb {
                 insertImportBatchLocked(connection, sourceName, bundle.events, bundle.legacy, importedAt)
             }
             writeMetaLocked(connection, META_MIGRATED_IMPORTED_SIG, signature)
+            advanceRollupEpoch(connection)
             connection.commit()
         } catch (failure: Throwable) {
             runCatching { connection.rollback() }
@@ -551,6 +716,7 @@ internal object LocalStatsDb {
                 statement.setLong(1, latest)
                 statement.executeUpdate()
             }
+            advanceRollupEpoch(connection)
             connection.commit()
             true
         } catch (failure: Throwable) {
@@ -591,8 +757,8 @@ internal object LocalStatsDb {
             val sql = """
                 INSERT INTO imported_events (
                     batch_id, seq, event_id, library_id, track_id, title, artist, album, album_artist,
-                    track_duration_ms, path, approximate, aliases_json, spans_json, precise_spans_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    track_duration_ms, path, approximate, aliases_json, spans_json, precise_spans_json, audio_fingerprint
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """.trimIndent()
             connection.prepareStatement(sql).use { statement ->
                 var pendingBatch = 0
@@ -612,6 +778,7 @@ internal object LocalStatsDb {
                     statement.setString(13, encodeStringSet(event.aliases))
                     statement.setString(14, encodeSpans(event.spans))
                     statement.setNullableString(15, event.preciseSpans?.let(::encodeSpans))
+                    statement.setNullableString(16, event.audioFingerprint?.takeIf(AudioFingerprint::isSupported))
                     statement.addBatch()
                     if (++pendingBatch >= 1_000) {
                         statement.executeBatch()

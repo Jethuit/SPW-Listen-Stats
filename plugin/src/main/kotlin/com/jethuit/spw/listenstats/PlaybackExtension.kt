@@ -1,29 +1,26 @@
 package com.jethuit.spw.listenstats
 
-import com.jethuit.spw.listenstats.data.PlaybackTracker
 import com.xuncorp.spw.workshop.api.PlaybackExtensionPoint
 import org.pf4j.Extension
 
 @Extension
 class PlaybackExtension : PlaybackExtensionPoint {
     override fun onStateChanged(state: PlaybackExtensionPoint.State) {
-        PlaybackTracker.onStateChanged(state)
+        PluginSession.current?.playback?.onStateChanged(state)
     }
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
-        PlaybackTracker.onIsPlayingChanged(isPlaying)
+        PluginSession.current?.playback?.onIsPlayingChanged(isPlaying)
     }
 
     override fun onSeekTo(position: Long) {
-        PlaybackTracker.onSeekTo(position)
+        PluginSession.current?.playback?.onSeekTo(position)
     }
 
     override fun onPositionUpdated(position: Long) {
-        PlaybackTracker.onPositionUpdated(position)
+        PluginSession.current?.playback?.onPositionUpdated(position)
     }
 
-    override fun onBeforeLoadLyrics(mediaItem: PlaybackExtensionPoint.MediaItem): String? {
-        PlaybackTracker.onMediaItemHint(mediaItem)
-        return null
-    }
+    // The host can prefetch lyrics before switching tracks.
+    override fun onBeforeLoadLyrics(mediaItem: PlaybackExtensionPoint.MediaItem): String? = null
 }

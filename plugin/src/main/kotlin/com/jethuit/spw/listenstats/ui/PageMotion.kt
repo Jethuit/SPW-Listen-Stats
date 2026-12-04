@@ -85,6 +85,7 @@ fun StatsPageEnter(
     exitMotion: StatsExitMotion = StatsExitMotion.Return,
     onExited: () -> Unit = {},
     onEntered: () -> Unit = {},
+    transitionTicket: Long = 0L,
     content: @Composable () -> Unit
 ) {
     val enabled = LocalStatsAnimationsEnabled.current
@@ -96,8 +97,8 @@ fun StatsPageEnter(
     val hostFade = LocalStatsHostFade.current
     val finished by rememberUpdatedState(onExited)
     val entered by rememberUpdatedState(onEntered)
-    // The four-key overload is absent in SPW 1.19's Compose runtime.
-    LaunchedEffect(keys = arrayOf(enabled, exiting, exitMotion, hostFade)) {
+    val currentTicket by rememberUpdatedState(transitionTicket)
+    LaunchedEffect(keys = arrayOf(enabled, exiting, exitMotion, hostFade, transitionTicket)) {
         UiPerformanceProbe.mark("page_transition_start", "exiting=$exiting motion=$exitMotion animations=$enabled")
         val navigating = exiting && exitMotion == StatsExitMotion.Navigate
         val targetOffset = if (navigating) offset.value else IntOffset(0, if (exiting) StatsPageOffsetPixels else 0)
@@ -131,6 +132,7 @@ fun StatsPageEnter(
             }
         }
         // A canceled/reversed exit cannot acknowledge completion or replay navigation.
+        if (transitionTicket != currentTicket) return@LaunchedEffect
         if (exiting) {
             UiPerformanceProbe.mark("page_transition_end", "exiting=true")
             finished()

@@ -33,9 +33,9 @@ private fun host(duration: Long, metadata: Boolean = true) = StatsData.empty().c
     listens = listOf(ListenEntry("row", song.id, START, duration)),
     tracks = if (metadata) mapOf(song.id to song) else emptyMap())
 private fun total(data: StatsData) = data.dailyMillis.values.sum()
-private fun flushTracker() {
-    val field = PlaybackTracker::class.java.getDeclaredField("executor").apply { isAccessible = true }
-    (field.get(PlaybackTracker) as ExecutorService).submit {}.get(4, TimeUnit.SECONDS)
+private fun flushTracker(tracker: PlaybackTrackerSession) {
+    val field = PlaybackTrackerSession::class.java.getDeclaredField("executor").apply { isAccessible = true }
+    (field.get(tracker) as ExecutorService).submit {}.get(4, TimeUnit.SECONDS)
 }
 
 fun main(args: Array<String>) {
@@ -49,15 +49,16 @@ fun main(args: Array<String>) {
         }
         WorkshopApi.instance = Proxy.newProxyInstance(WorkshopApi::class.java.classLoader,
             arrayOf(WorkshopApi::class.java)) { _, method, _ -> if (method.name == "getPlayback") playback else null } as WorkshopApi
-        PlaybackTracker.initialize()
+        val tracker = PlaybackTrackerSession()
+        tracker.initialize()
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
         val pool = java.util.concurrent.Executors.newSingleThreadExecutor()
         try {
             repeat(10_000) { LiveStore.upsert(piece("fixture-$it", START + 1000L * it, 500)) }
-            PlaybackTracker.onIsPlayingChanged(true); flushTracker()
-            PlaybackTracker.onPositionUpdated(0); flushTracker()
-            PlaybackTracker.onPositionUpdated(200); flushTracker()
+            tracker.onIsPlayingChanged(true); flushTracker(tracker)
+            tracker.onPositionUpdated(0); flushTracker(tracker)
+            tracker.onPositionUpdated(200); flushTracker(tracker)
             val captured = LiveStore.snapshot().filter { it.durationMs > 0 }.sumOf { it.durationMs }
             Thread.sleep(250)
             val future = pool.submit<StatsData> {
@@ -69,8 +70,8 @@ fun main(args: Array<String>) {
             }
             check(entered.await(5, TimeUnit.SECONDS))
             val started = System.nanoTime()
-            PlaybackTracker.onPositionUpdated(450)
-            flushTracker()
+            tracker.onPositionUpdated(450)
+            flushTracker(tracker)
             val callbackMicros = (System.nanoTime() - started) / 1000
             check(LiveStore.snapshot().any { it.trackId == "active" && it.durationMs > 0 })
             val saveStart = System.nanoTime()
@@ -81,7 +82,7 @@ fun main(args: Array<String>) {
         } finally {
             release.countDown()
             pool.shutdownNow()
-            PlaybackTracker.shutdown()
+            tracker.close()
         }
     }
     test("an older merge cannot publish an alias onto a concurrently replaced record") {
@@ -222,26 +223,27 @@ fun main(args: Array<String>) {
         }
         WorkshopApi.instance = Proxy.newProxyInstance(WorkshopApi::class.java.classLoader,
             arrayOf(WorkshopApi::class.java)) { _, method, _ -> if (method.name == "getPlayback") playback else null } as WorkshopApi
-        PlaybackTracker.initialize()
+        val tracker = PlaybackTrackerSession()
+        tracker.initialize()
         try {
-            PlaybackTracker.onIsPlayingChanged(true); flushTracker()
-            PlaybackTracker.onPositionUpdated(0); flushTracker()
+            tracker.onIsPlayingChanged(true); flushTracker(tracker)
+            tracker.onPositionUpdated(0); flushTracker(tracker)
             block.set(true)
-            PlaybackTracker.onPositionUpdated(238_000)
+            tracker.onPositionUpdated(238_000)
             check(entered.await(2, TimeUnit.SECONDS))
-            PlaybackTracker.onPositionUpdated(239_000)
+            tracker.onPositionUpdated(239_000)
             val switchWall = System.currentTimeMillis()
             current.set(media("b"))
-            release.countDown(); flushTracker()
-            PlaybackTracker.onPositionUpdated(0); flushTracker()
+            release.countDown(); flushTracker(tracker)
+            tracker.onPositionUpdated(0); flushTracker(tracker)
             Thread.sleep(20)
-            PlaybackTracker.onPositionUpdated(1_000); flushTracker()
+            tracker.onPositionUpdated(1_000); flushTracker(tracker)
             val b = LiveStore.snapshot().single { it.trackId == "b" }
             check(b.startTimeMs >= switchWall - 5_000) { "B start shifted backwards by ${switchWall - b.startTimeMs}ms" }
             val hostB = StatsData.empty().copy(listens = listOf(ListenEntry("b-row", "b", b.startTimeMs, 400_000)),
                 tracks = mapOf("b" to song.copy(id = "b", durationMs = 600_000)))
             check(LiveStore.merge(hostB).events.count { it.track.id == "b" } == 1)
-        } finally { release.countDown(); PlaybackTracker.shutdown() }
+        } finally { release.countDown(); tracker.close() }
     }
     test("one observed B between two qualified A plays ends the old session before rejecting B's position") {
         isolate(root, "single-observation-switch")
@@ -254,15 +256,16 @@ fun main(args: Array<String>) {
         }
         WorkshopApi.instance = Proxy.newProxyInstance(WorkshopApi::class.java.classLoader,
             arrayOf(WorkshopApi::class.java)) { _, method, _ -> if (method.name == "getPlayback") playback else null } as WorkshopApi
-        PlaybackTracker.initialize()
-        fun position(value: Long) { PlaybackTracker.onPositionUpdated(value); flushTracker() }
+        val tracker = PlaybackTrackerSession()
+        tracker.initialize()
+        fun position(value: Long) { tracker.onPositionUpdated(value); flushTracker(tracker) }
         fun qualifiedPlay() {
             position(0)
             Thread.sleep(1_200); position(1_200)
             Thread.sleep(1_200); position(2_400)
         }
         try {
-            PlaybackTracker.onIsPlayingChanged(true); flushTracker()
+            tracker.onIsPlayingChanged(true); flushTracker(tracker)
             position(0) // Initial metadata observation, no position accepted yet.
             qualifiedPlay()
             val first = LiveStore.snapshot().single()
@@ -283,7 +286,7 @@ fun main(args: Array<String>) {
                 "closed=$firstClosed; live=${live.playCount("a")}/${expected}ms; " +
                     "synced=${synced.playCount("a")}/${total(synced)}ms"
             }
-        } finally { PlaybackTracker.shutdown() }
+        } finally { tracker.close() }
     }
     test("current local identity survives a live-primary alias, longer old imports, roundtrip and another play") {
         isolate(root, "live-primary-migration")

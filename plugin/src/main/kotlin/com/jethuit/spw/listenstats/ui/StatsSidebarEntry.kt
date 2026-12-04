@@ -22,7 +22,8 @@ import com.xuncorp.spw.workshop.api.hook.UiHookCall
 /** Append in the native MusicLibrary expansion slot, as used by Salt-Extend-Online. */
 object StatsSidebarEntry {
     fun register(addHook: (String, String, String, List<String>, ComposableHook) -> AutoCloseable,
-                 replaceHook: (String, String, String, List<String>, ComposableHook) -> AutoCloseable): AutoCloseable {
+                 replaceHook: (String, String, String, List<String>, ComposableHook) -> AutoCloseable,
+                 showSidebar: () -> Boolean = { StatsEntryPlacement.showSidebar }): AutoCloseable {
         val bridge = HostUiRuntime.require()
         checkNotNull(bridge.sidebar) { "Native sidebar control unavailable" }
         val selection = checkNotNull(bridge.sidebarSelection) { "Native sidebar selection unavailable" }
@@ -39,14 +40,14 @@ object StatsSidebarEntry {
                         is ProvidedValue<*> -> arrayOf(argument)
                         else -> argument as Array<out ProvidedValue<*>>
                     }
-                    selection.Provider(values, checkNotNull(call.arguments[1]))
+                    selection.Provider(values, checkNotNull(call.arguments[1]), bridge.acceptingActions && showSidebar())
                 }
             })
         handles += addHook(site.target.className, site.target.name, site.callerClass,
             site.target.parameters.dropLast(2), object : ComposableHook() {
                 @Composable
                 override fun Content(call: UiHookCall) {
-                    if (StatsEntryPlacement.showSidebar && isMusicLibrary(call.getArgument(0))) StatsSidebarButton()
+                    if (bridge.acceptingActions && showSidebar() && isMusicLibrary(call.getArgument(0))) StatsSidebarButton()
                 }
             })
         } catch (failure: Throwable) { throw handles.registrationFailed(failure) }

@@ -1,6 +1,7 @@
 package com.jethuit.spw.listenstats.data
 
 import com.jethuit.spw.listenstats.PluginLog
+import com.jethuit.spw.listenstats.PluginSession
 import com.xuncorp.spw.workshop.api.WorkshopApi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -129,6 +130,12 @@ object BackupService {
 
     @Synchronized internal fun importedBundle(): BackupBundle = imported()
 
+    @Synchronized internal fun prepareRollupInputs(expectedRevision: Long): Boolean {
+        if (revision() != expectedRevision) return false
+        ensureLegacySyncedLocked(currentDirectory())
+        return revision() == expectedRevision
+    }
+
     @Synchronized private fun imported(): BackupBundle {
         val rev = revision()
         val directory = currentDirectory()
@@ -153,10 +160,14 @@ object BackupService {
         return if (LocalStatsDb.latestImportBatchId(directory) == null) null else rev
     }
 
-    @Synchronized fun undoImport(expectedRevision: Long) {
+    @Synchronized fun undoImport(expectedRevision: Long) = undoImport(expectedRevision) {}
+
+    @Synchronized internal fun undoImport(expectedRevision: Long, checkActive: () -> Unit) {
+        checkActive()
         check(revision() == expectedRevision) { "导入记录已变化，请重新选择撤销" }
         val directory = currentDirectory()
         ensureLegacySyncedLocked(directory)
+        checkActive()
         val deleted = LocalStatsDb.deleteLatestImportBatch(directory)
         check(deleted) { "没有可撤销的导入" }
         cache = null
@@ -191,7 +202,7 @@ object BackupService {
         check(data.importedRevision == null || data.importedRevision == revision()) { "导入记录已更新，请刷新统计后再导出" }
         val existing = imported()
         val bundle = BackupCodec.union(
-            BackupBundle(LiveStore.correctImportedEvents(data.events)),
+            BackupBundle(LiveStore.correctImportedEvents(withLocalFingerprints(data.events))),
             existing.copy(events = LiveStore.correctImportedEvents(existing.events))
         )
         val start = StatisticsStart.read()
@@ -201,17 +212,16 @@ object BackupService {
         BackupCodec.writeAtomic(file, exported)
     }
 
-    suspend fun undoBackup(expectedRevision: Long): Boolean {
-        if (!BackupDialogs.confirm("撤销上次导入", "恢复到上次导入前的统计？本机新听的记录会保留。")) return false
-        return try {
-            withContext(Dispatchers.IO) {
-                check(StatsStore.hasLibraryAccess()) { "请先授权曲库读取权限" }
-                undoImport(expectedRevision)
-            }
-            WorkshopApi.ui.toast("已撤销上次导入", WorkshopApi.Ui.ToastType.Success)
-            true
-        } catch (cancelled: CancellationException) { throw cancelled }
-        catch (failure: Exception) { report("撤销导入", failure); false }
+    private fun withLocalFingerprints(events: List<ListeningEvent>): List<ListeningEvent> {
+        val fingerprints = PluginSession.current?.fingerprints?.snapshotForRecording() ?: return events
+        val source = DataFiles.sourceId()
+        val byTrack = HashMap<TrackMeta, String?>()
+        return events.map { event ->
+            if (event.audioFingerprint != null || event.libraryId != source || event.track.path.isBlank()) return@map event
+            val track = event.track
+            val digest = if (track in byTrack) byTrack[track] else fingerprints.fingerprint(track).also { byTrack[track] = it }
+            if (digest == null) event else event.copy(audioFingerprint = digest)
+        }
     }
 
     suspend fun export(data: StatsData) {
@@ -276,7 +286,7 @@ object BackupService {
             LiveStore.merge(host, bundle.events, visibility::isVisible), visibleLegacy)
     }
 
-    private suspend fun report(action: String, failure: Throwable) {
+    internal suspend fun report(action: String, failure: Throwable) {
         PluginLog.error("backup $action failed", failure)
         // Error reporting is best effort; the original failure remains in the log.
         try { BackupDialogs.message("$action 失败", "$action 失败：${failure.message}", error = true) }

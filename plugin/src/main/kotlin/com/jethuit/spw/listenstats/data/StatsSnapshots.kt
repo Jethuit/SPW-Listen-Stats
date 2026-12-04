@@ -1,6 +1,7 @@
 package com.jethuit.spw.listenstats.data
 
 import androidx.compose.ui.text.font.FontFamily
+import com.jethuit.spw.listenstats.PluginSession
 import com.jethuit.spw.listenstats.DisplayPreferences
 import com.jethuit.spw.listenstats.PageOptions
 import com.jethuit.spw.listenstats.Prefs
@@ -36,24 +37,44 @@ class StatsSnapshotSession(
     private val read: () -> StatsData,
     private val preferences: () -> DisplayPreferences = Prefs::displayPreferences,
     private val hasAccess: () -> Boolean = { true },
-    private val prepareHostFont: () -> FontFamily? = { null }
+    private val prepareHostFont: () -> FontFamily? = { null },
+    parentJob: Job? = null
 ) {
-    constructor() : this(StatsStore::load, Prefs::displayPreferences, StatsStore::hasLibraryAccess, {
+    constructor() : this(StatsStore::load, null)
+
+    internal constructor(read: () -> StatsData, parentJob: Job?) : this(read,
+        Prefs::displayPreferences, StatsStore::hasLibraryAccess, {
         val appearance = HostAppearanceReader.read()
         HostFont.load(appearance.fontStrategy, appearance.customFontPath)
-    })
+    }, parentJob)
 
-    internal val pageActions = SupervisorJob()
+    internal val pageActions = SupervisorJob(parentJob)
     private val mutex = Mutex()
     private var lastSuccess: StatsData? = null
     @Volatile var latest: PreparedStatistics? = null
         private set
 
-    suspend fun reset(start: Long) = changeStatisticsStart { BackupService.resetStatistics(start) }
+    suspend fun reset(start: Long) = changeStatistics { BackupService.resetStatistics(start) }
 
-    suspend fun restore(expectedStart: Long) = changeStatisticsStart { BackupService.restoreStatistics(expectedStart) }
+    suspend fun restore(expectedStart: Long) = changeStatistics { BackupService.restoreStatistics(expectedStart) }
 
-    private suspend fun changeStatisticsStart(change: () -> Unit) {
+    internal enum class UndoResult { Empty, Cancelled, Undone }
+
+    internal suspend fun undoLastImport(confirm: suspend () -> Boolean): UndoResult {
+        val revision = withContext(Dispatchers.IO) { BackupService.undoRevision() }
+            ?: return UndoResult.Empty
+        if (!confirm()) return UndoResult.Cancelled
+        withContext(Dispatchers.IO) {
+            val operation = coroutineContext
+            changeStatistics {
+                check(hasAccess()) { "请先授权曲库读取权限" }
+                BackupService.undoImport(revision, operation::ensureActive)
+            }
+        }
+        return UndoResult.Undone
+    }
+
+    private suspend fun changeStatistics(change: () -> Unit) {
         mutex.lock()
         try {
             coroutineContext.ensureActive()
@@ -67,6 +88,7 @@ class StatsSnapshotSession(
                      prepareFont: Boolean = false): PreparedStatistics {
         mutex.lock()
         try {
+            coroutineContext.ensureActive()
             val previous = latest
             val hasLibraryAccess = hasAccess()
             val reused = hasLibraryAccess && reuse && previous != null && !previous.data.libraryAccessDenied
@@ -102,69 +124,52 @@ class StatsSnapshotSession(
     }
 }
 
-/** Preload without holding the UI thread; replacing a session invalidates late callbacks. */
-object StatsSnapshots {
-    @Volatile var current: StatsSnapshotSession? = null
-        private set
-    private var scope: CoroutineScope? = null
-    private var preload: Deferred<PreparedStatistics>? = null
-
-    fun start(session: StatsSnapshotSession = StatsSnapshotSession(), initialize: () -> Unit = Prefs::initialize,
-              preloadAfter: Deferred<Unit>? = null) {
-        stop()
+/** Preload without holding the UI thread; cancellation invalidates queued ready callbacks. */
+internal class StatsSnapshotPreload(
+    val session: StatsSnapshotSession,
+    private val scope: CoroutineScope,
+    initialize: () -> Unit = Prefs::initialize,
+    preloadAfter: Deferred<Unit>? = null
+) {
+    private val preload = scope.async(Dispatchers.IO, start = CoroutineStart.LAZY) {
         UiPerformanceProbe.mark("preload_start")
-        val owner = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        current = session
-        scope = owner
-        preload = owner.async {
-            val initializeStarted = System.nanoTime()
-            initialize()
-            val initialized = System.nanoTime()
-            // Preferences stay available for the entry's first frame. History IO and
-            // aggregation wait until UI integration has finished competing for startup resources.
-            if (preloadAfter != null) UiPerformanceProbe.mark("preload_wait_ui")
-            preloadAfter?.await()
-            ensureActive()
-            val readStarted = System.nanoTime()
-            UiPerformanceProbe.mark("preload_read_start")
-            val prepared = session.load(reuse = true, prepareFont = true)
-            ensureActive()
-            PluginLog.info("Statistics preload: preferences_ms=${(initialized - initializeStarted) / 1_000_000}; " +
-                "ui_wait_ms=${(readStarted - initialized) / 1_000_000}; " +
-                "read_ms=${(System.nanoTime() - readStarted) / 1_000_000}; error=${prepared.data.error != null}")
-            UiPerformanceProbe.mark("preload_ready")
-            prepared
-        }
+        val initializeStarted = System.nanoTime()
+        initialize()
+        val initialized = System.nanoTime()
+        // Preferences stay available for the entry's first frame. History IO and
+        // aggregation wait until UI integration has finished competing for startup resources.
+        if (preloadAfter != null) UiPerformanceProbe.mark("preload_wait_ui")
+        preloadAfter?.await()
+        ensureActive()
+        val readStarted = System.nanoTime()
+        UiPerformanceProbe.mark("preload_read_start")
+        val prepared = session.load(reuse = true, prepareFont = true)
+        ensureActive()
+        PluginLog.info("Statistics preload: preferences_ms=${(initialized - initializeStarted) / 1_000_000}; " +
+            "ui_wait_ms=${(readStarted - initialized) / 1_000_000}; " +
+            "read_ms=${(System.nanoTime() - readStarted) / 1_000_000}; error=${prepared.data.error != null}")
+        UiPerformanceProbe.mark("preload_ready")
+        prepared
     }
 
-    fun stop() {
-        current?.pageActions?.cancel()
-        current = null
-        scope?.cancel()
-        scope = null
-        preload = null
-        HostDatabase.close()
-    }
+    fun start() { preload.start() }
+
+    suspend fun awaitInitialRead() { preload.await() }
 
     fun prepareOpen(ready: () -> Unit) {
         val requested = System.nanoTime()
         UiPerformanceProbe.mark("open_prepare_requested")
-        val session = current
-        // Standalone synthetic navigation checks do not start the plugin lifecycle.
-        if (session == null) { ready(); return }
-        val preparation = preload ?: return
-        val owner = scope ?: return
-        owner.launch {
-            preparation.await()
+        scope.launch(Dispatchers.IO) {
+            preload.await()
             session.load(reuse = true, prepareFont = true)
             ensureActive()
             val prepared = System.nanoTime()
             UiPerformanceProbe.mark("open_prepare_complete", "prepare_ms=${(prepared - requested) / 1_000_000}")
             SwingUtilities.invokeLater {
-                if (current === session) {
+                if (scope.isActive && session.pageActions.isActive) {
                     val edtQueueMs = (System.nanoTime() - prepared) / 1_000_000
                     UiPerformanceProbe.mark("open_ready", "edt_queue_ms=$edtQueueMs")
-                    owner.launch {
+                    scope.launch(Dispatchers.IO) {
                         PluginLog.info("Statistics open: prepare_ms=${(prepared - requested) / 1_000_000}; " +
                             "edt_queue_ms=$edtQueueMs")
                     }
@@ -173,4 +178,36 @@ object StatsSnapshots {
             }
         }
     }
+}
+
+/** Public entry points also support the isolated page and navigation checks. */
+object StatsSnapshots {
+    private class Standalone(val scope: CoroutineScope, val preload: StatsSnapshotPreload)
+
+    @Volatile private var standalone: Standalone? = null
+    val current: StatsSnapshotSession? get() = preload()?.session
+
+    fun start(session: StatsSnapshotSession = StatsSnapshotSession(), initialize: () -> Unit = Prefs::initialize,
+              preloadAfter: Deferred<Unit>? = null) {
+        stop()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val preload = StatsSnapshotPreload(session, scope, initialize, preloadAfter)
+        standalone = Standalone(scope, preload)
+        preload.start()
+    }
+
+    fun stop() {
+        val previous = standalone ?: return
+        standalone = null
+        previous.preload.session.pageActions.cancel()
+        previous.scope.cancel()
+        HostDatabase.close()
+    }
+
+    fun prepareOpen(ready: () -> Unit) {
+        val preload = preload()
+        if (preload == null) ready() else preload.prepareOpen(ready)
+    }
+
+    private fun preload(): StatsSnapshotPreload? = PluginSession.current?.snapshotPreload ?: standalone?.preload
 }

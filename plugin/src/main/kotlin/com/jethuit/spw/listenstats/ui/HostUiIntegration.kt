@@ -24,7 +24,8 @@ class HostUiIntegration(
     private val ready: (HostUiBridge) -> Unit = {},
     private val releaseFailed: (Throwable) -> Unit = {
         PluginLog.error("Deferred host UI cleanup failed; restart SPW before enabling statistics again", it)
-    }
+    },
+    private val deferRelease: Boolean = false
 ) : AutoCloseable {
     private val stopped = AtomicBoolean(false)
     private val session = synchronized(sessionLock) { ++generation }
@@ -189,7 +190,7 @@ class HostUiIntegration(
         stopped.set(true)
         actionBridge?.stopActions()
         worker.shutdownNow()
-        if (EventQueue.isDispatchThread()) {
+        if (!deferRelease && EventQueue.isDispatchThread()) {
             if (!claimRelease(queuedOnly = false)) return
             try { releaseOwned() } finally { synchronized(releaseLock) { releasing = false } }
         } else {

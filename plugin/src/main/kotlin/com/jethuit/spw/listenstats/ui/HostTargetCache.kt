@@ -41,13 +41,18 @@ open class HostTargetCache(val file: Path, val pluginVersion: String) {
         val caption = data.getValue("caption").jsonArray.also { check(it.size == 2) }
         val theme = data.getValue("theme").jsonArray.also { check(it.size == 2) }
         val sidebar = data["sidebar"]?.takeUnless { it is JsonNull }?.jsonArray?.also { check(it.size == 4) }
+        val queue = data.getValue("queueNotification").takeUnless { it is JsonNull }?.jsonArray?.also { check(it.size == 3) }
+        val queueWarning = data.getValue("queueNotificationWarning").jsonPrimitive.contentOrNull
+        check(queue == null || queueWarning == null) { "Queue cache has both a target and an unavailable reason" }
         return HostUiTargets(site(data.getValue("page")), site(data.getValue("layer")),
             HostNavigationTargets(field(nav[0]), field(nav[1]), method(nav[2]), method(nav[3]),
                 method(nav[4]), method(nav[5]), field(nav[6]), method(nav[7]), method(nav[8])),
             data.getValue("transitions").jsonArray.map(::method).also { check(it.size == 3) },
             HostCaptionTargets(site(caption[0]), method(caption[1])),
             HostThemeTargets(method(theme[0]), method(theme[1])), emptyList(),
-            sidebar?.let { HostSidebarTargets(site(it[0]), method(it[1]), method(it[2]), site(it[3])) })
+            sidebar?.let { HostSidebarTargets(site(it[0]), method(it[1]), method(it[2]), site(it[3])) },
+            queue?.let { QueueNotificationTarget(method(it[0]), field(it[1]), method(it[2])) },
+            queueWarning)
     }
     /** Serialize/write temporary off EDT. The caller guards only the final atomic publication. */
     open fun prepare(identity: Identity, targets: HostUiTargets): Path {
@@ -72,6 +77,10 @@ open class HostTargetCache(val file: Path, val pluginVersion: String) {
                 put("sidebar", targets.sidebar?.let { value -> buildJsonArray {
                     add(site(value.entry)); add(method(value.control)); add(method(value.route)); add(site(value.style))
                 } } ?: JsonNull)
+                put("queueNotification", targets.queueNotification?.let { value -> buildJsonArray {
+                    add(method(value.coroutine)); add(field(value.items)); add(method(value.success))
+                } } ?: JsonNull)
+                put("queueNotificationWarning", targets.queueNotificationWarning?.let(::JsonPrimitive) ?: JsonNull)
             })
         }.toString()
         Files.createDirectories(file.toAbsolutePath().parent)
@@ -83,5 +92,5 @@ open class HostTargetCache(val file: Path, val pluginVersion: String) {
         // No non-atomic replacement fallback: failed cache storage must not affect installed hooks.
         Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
     }
-    companion object { const val FORMAT = 3 }
+    companion object { const val FORMAT = 4 }
 }

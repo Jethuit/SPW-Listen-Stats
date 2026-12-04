@@ -3,11 +3,6 @@
 package com.jethuit.spw.listenstats.ui
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.MutableTransitionState
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -76,18 +71,13 @@ data class SegmentOption(
 private val ControlHeight = 34.dp
 
 @Composable
-fun BackupMenu(onImport: () -> Unit, onExport: () -> Unit, onUndo: (() -> Unit)? = null) {
+fun BackupMenu(onImport: () -> Unit, onExport: () -> Unit) {
     val colors = LocalStatsColors.current
-    val options = buildList {
-        add("import" to "导入")
-        add("export" to "导出")
-        if (onUndo != null) add("undo" to "撤销上次导入")
-    }
+    val options = listOf("import" to "导入", "export" to "导出")
     CompactMenuButton("更多操作", options, onSelected = {
         when (it) {
             "import" -> onImport()
             "export" -> onExport()
-            "undo" -> onUndo?.invoke()
         }
     }, buttonSize = 40.dp) {
         Box(Modifier.size(20.dp).drawWith {
@@ -110,7 +100,6 @@ fun CompactMenuButton(
     icon: @Composable () -> Unit
 ) {
     val colors = LocalStatsColors.current
-    val duration = statsMotionDurationMillis()
     val density = LocalDensity.current
     val measurer = rememberTextMeasurer()
     val labelWidth = options.maxOfOrNull { measurer.measure(it.second, SaltTheme.textStyles.main).size.width } ?: 0
@@ -121,8 +110,6 @@ fun CompactMenuButton(
     val exiting = LocalStatsPageExiting.current
     LaunchedEffect(exiting) { if (exiting) expanded = false }
     var anchor by remember { mutableStateOf<IntRect?>(null) }
-    val visibility = remember(exiting) { MutableTransitionState(false) }
-    visibility.targetState = expanded
     Box(Modifier.onGloballyPositioned {
         val bounds = it.boundsInWindow()
         anchor = IntRect(bounds.left.roundToInt(), bounds.top.roundToInt(),
@@ -139,38 +126,36 @@ fun CompactMenuButton(
             icon()
         }
         val bounds = anchor
-        if (!exiting && (visibility.currentState || visibility.targetState) && bounds != null) {
+        if (!exiting && expanded && bounds != null) {
             Popup(
                 popupPositionProvider = remember(bounds, density, checkable) {
                     SelectMenuPositionProvider(bounds, with(density) { 4.dp.roundToPx() },
                         alignEnd = !checkable, alignCenter = checkable)
                 },
                 onDismissRequest = { expanded = false },
-                properties = PopupProperties(focusable = expanded, dismissOnClickOutside = true)
+                properties = PopupProperties(focusable = true, dismissOnClickOutside = true)
             ) {
-                AnimatedVisibility(
-                    visibleState = visibility,
-                    enter = fadeIn(tween(duration)),
-                    exit = fadeOut(tween(duration))
+                FloatingGlassContainer(
+                    cornerRadius = 9.dp,
+                    fallbackColor = if (checkable) SaltTheme.colors.popup else colors.background,
+                    fallbackShadow = 4.dp,
+                    fallbackBorder = if (checkable) BorderStroke(Dp.Hairline, SolidColor(SaltTheme.colors.stroke))
+                        else BorderStroke(1.dp, SolidColor(colors.line))
                 ) {
-                    Surface(shape = AppShape(9.dp),
-                        color = if (checkable) SaltTheme.colors.popup else colors.background,
-                        shadowElevation = 4.dp,
-                        border = if (checkable) BorderStroke(Dp.Hairline, SolidColor(SaltTheme.colors.stroke))
-                            else BorderStroke(1.dp, SolidColor(colors.line))) {
-                        // Backup actions stay compact; selectable toolbar menus reserve a check column.
-                        Column(Modifier.width(menuWidth).then(if (checkable) Modifier.padding(4.dp) else Modifier)) {
-                            options.forEach { (value, label) ->
-                                if (checkable) {
-                                    CheckedMenuItem(label, value == selected) {
-                                        if (expanded) { expanded = false; onSelected(value) }
-                                    }
-                                } else {
-                                    Surface(color = if (value == selected) colors.controlBackground else Color.Transparent) {
-                                        PopupMenuItem(onClick = {
-                                            if (expanded) { expanded = false; onSelected(value) }
-                                        }, text = label)
-                                    }
+                    // Backup actions stay compact; selectable toolbar menus reserve a check column.
+                    Column(Modifier.width(menuWidth).then(if (checkable) Modifier.padding(4.dp) else Modifier)) {
+                        options.forEach { (value, label) ->
+                            if (checkable) {
+                                CheckedMenuItem(label, value == selected) {
+                                    expanded = false
+                                    onSelected(value)
+                                }
+                            } else {
+                                Surface(color = if (value == selected) colors.controlBackground else Color.Transparent) {
+                                    PopupMenuItem(onClick = {
+                                        expanded = false
+                                        onSelected(value)
+                                    }, text = label)
                                 }
                             }
                         }
@@ -425,12 +410,12 @@ fun SelectBox(
                     onDismissRequest = { expanded = false },
                     properties = PopupProperties(focusable = true, dismissOnClickOutside = true)
                 ) {
-                    Surface(
+                    FloatingGlassContainer(
                         modifier = Modifier.width(menuWidth),
-                        shape = AppShape(9.dp),
-                        color = colors.background,
-                        border = BorderStroke(1.dp, SolidColor(colors.line)),
-                        shadowElevation = 4.dp
+                        cornerRadius = 9.dp,
+                        fallbackColor = colors.background,
+                        fallbackBorder = BorderStroke(1.dp, SolidColor(colors.line)),
+                        fallbackShadow = 4.dp
                     ) {
                         Box(Modifier.padding(6.dp)) {
                             Column(
@@ -628,10 +613,11 @@ fun StatsTooltip(data: TooltipData?, positionProvider: PopupPositionProvider? = 
     val density = androidx.compose.ui.platform.LocalDensity.current
     val position = IntOffset(data.x.toInt(), data.y.toInt())
     Popup(popupPositionProvider = positionProvider ?: FixedPositionProvider(position, with(density) { 14.dp.roundToPx() })) {
-        Surface(
-            shape = AppShape(10.dp),
-            color = colors.tooltipBackground,
-            shadowElevation = 8.dp
+        FloatingGlassContainer(
+            cornerRadius = 10.dp,
+            fallbackColor = colors.tooltipBackground,
+            fallbackBorder = null,
+            fallbackShadow = 8.dp
         ) {
             Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
                 Text(
@@ -653,5 +639,31 @@ fun StatsTooltip(data: TooltipData?, positionProvider: PopupPositionProvider? = 
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun FloatingGlassContainer(
+    cornerRadius: Dp,
+    fallbackColor: Color,
+    fallbackBorder: BorderStroke?,
+    fallbackShadow: Dp,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit
+) {
+    val glassSource = LocalStatsGlassSource.current
+    if (glassSource != null && HostSaltGlass.popupSharesHostCanvas) {
+        Box(modifier.hostGlass(glassSource, cornerRadius)) {
+            content()
+        }
+    } else {
+        Surface(
+            modifier = modifier,
+            shape = AppShape(cornerRadius),
+            color = fallbackColor,
+            border = fallbackBorder,
+            shadowElevation = fallbackShadow,
+            content = content
+        )
     }
 }

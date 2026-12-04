@@ -12,7 +12,11 @@ data class HostCaptionTargets(val entry: HostUiSite, val control: HostMethod)
 data class HostThemeTargets(val configs: HostMethod, val dark: HostMethod)
 
 data class HostSidebarTargets(val entry: HostUiSite, val control: HostMethod, val route: HostMethod, val style: HostUiSite)
+data class QueueNotificationTarget(val coroutine: HostMethod, val items: HostField, val success: HostMethod)
+
 data class HostUiTargets(val page: HostUiSite, val layer: HostUiSite,
     val navigation: HostNavigationTargets, val transitions: List<HostMethod>,
     val caption: HostCaptionTargets?, val theme: HostThemeTargets?, val warnings: List<String>,
-    val sidebar: HostSidebarTargets? = null)
+    val sidebar: HostSidebarTargets? = null,
+    val queueNotification: QueueNotificationTarget? = null,
+    val queueNotificationWarning: String? = null)

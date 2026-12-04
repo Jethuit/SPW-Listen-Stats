@@ -1,5 +1,7 @@
 package com.jethuit.spw.listenstats.ui
 
+import net.bytebuddy.jar.asm.Type
+
 /**
  * Structural discovery adapted from SPW-Lyrics (MIT, GaBoron, 2026).
  * Salt Layer, native transitions and back-overlay priority are statistics-specific rules.
@@ -12,6 +14,10 @@ object HostUiDiscovery {
     private const val LAYER = "(Landroidx/compose/ui/Modifier;ZLkotlin/jvm/functions/Function3;Landroidx/compose/runtime/Composer;II)V"
     private const val CAPTION = "(Lkotlin/jvm/functions/Function0;Ljava/lang/String;Landroidx/compose/ui/Modifier;ZLjava/lang/String;FLkotlin/jvm/functions/Function3;Landroidx/compose/runtime/Composer;II)V"
     private const val CONFIG = "(Landroidx/compose/runtime/Composer;)L"
+    private const val PLAYBACK_CONTROLLER = "com/xuncorp/voxzen/service/PlaybackController"
+    private const val QUEUE_ITEMS = "[Lcom/xuncorp/pisces/PiscesMediaItem;"
+    private const val INVOKE_SUSPEND = "(Ljava/lang/Object;)Ljava/lang/Object;"
+    private const val QUEUE_SUCCESS = "(Ljava/lang/String;)V"
 
     fun discover(index: HostBytecodeIndex): HostUiTargets {
         val bodies = index.methods
@@ -91,7 +97,42 @@ object HostUiDiscovery {
         val caption = optional("titlebar") { caption(index) }
         val theme = caption?.let { optional("theme") { theme(index, it.control.owner) } }
         val sidebar = optional("sidebar") { sidebar(index) }
-        return HostUiTargets(page, layer, navigation, transitions, caption, theme, warnings, sidebar)
+        // A missing queue coroutine is a supported fallback and may be cached for this archive.
+        var queueWarning: String? = null
+        val queue = try { queueNotification(index) } catch (failure: IllegalStateException) {
+            queueWarning = failure.message ?: failure.javaClass.simpleName
+            null
+        }
+        return HostUiTargets(page, layer, navigation, transitions, caption, theme, warnings, sidebar,
+            queue, queueWarning)
+    }
+
+    /** Follow the public queue action into the coroutine and require one static success call. */
+    private fun queueNotification(index: HostBytecodeIndex): QueueNotificationTarget {
+        val add = unique(index.methods.filter { body ->
+            val method = body.method
+            if (method.owner != PLAYBACK_CONTROLLER || method.name != "addToPlayNext" ||
+                !body.isPublic || body.isStatic || method.returnType != "V") return@filter false
+            val parameters = Type.getArgumentTypes(method.descriptor)
+            parameters.size == 2 && parameters[1].descriptor == QUEUE_ITEMS &&
+                parameters[0].sort == Type.OBJECT && index.queueClasses[parameters[0].internalName]?.isEnum == true
+        }, "queue controller action")
+        val serviceCall = unique(add.calls.filter { target ->
+            target.name == add.method.name && target.descriptor == add.method.descriptor && target.owner != PLAYBACK_CONTROLLER
+        }, "queue service call")
+        val service = checkNotNull(index.body(serviceCall)) { "Queue service method is not indexed" }
+        val coroutineOwner = unique(service.constructedTypes.filter {
+            index.queueClasses[it]?.parent == HostBytecodeIndex.SUSPEND_LAMBDA
+        }, "queue coroutine")
+        val coroutine = checkNotNull(index.body(HostMethod(coroutineOwner, "invokeSuspend", INVOKE_SUSPEND))) {
+            "Queue coroutine invokeSuspend is not indexed"
+        }
+        check(!coroutine.isStatic) { "Queue coroutine invokeSuspend must be an instance method" }
+        val items = unique(index.queueClasses.getValue(coroutineOwner).instanceFields.filter {
+            it.descriptor == QUEUE_ITEMS
+        }, "queue coroutine items")
+        val success = unique(coroutine.staticCalls.filter { it.descriptor == QUEUE_SUCCESS }, "queue success call")
+        return QueueNotificationTarget(coroutine.method, items, success)
     }
 
     /** Follow the native route row, its public accessor and the lazy-item call site. */

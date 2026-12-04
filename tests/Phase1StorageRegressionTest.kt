@@ -10,9 +10,9 @@ import kotlinx.serialization.json.put
 import java.lang.reflect.Proxy
 import java.nio.file.Files
 import java.nio.file.Path
-import java.sql.DriverManager
 import java.time.Instant
 import java.time.LocalDate
+import java.util.TimeZone
 import java.util.UUID
 
 private val EPOCH = Instant.parse("2026-11-01T10:00:00Z").toEpochMilli()
@@ -51,6 +51,35 @@ fun main(args: Array<String>) {
     Class.forName("org.sqlite.JDBC")
     val root = Path.of(args.single()).resolve("phase1")
     Files.createDirectories(root)
+
+    test("startup and playback recovery defer the complete live history read") {
+        isolate(root, "live-lazy-read")
+        fun row(id: String, finalized: Boolean) = LiveSession(
+            id = id, trackId = id, startTimeMs = EPOCH, durationMs = 5_000,
+            title = id, artist = "", album = "", albumArtist = "", trackDurationMs = 10_000,
+            finalized = finalized, spans = mutableListOf(ListeningSpan(EPOCH, 5_000))
+        )
+        LiveStore.upsert(row("history", true))
+        LiveStore.upsert(row("resume", false))
+        LiveStore.upsert(row("other", false))
+        LiveStore.save()
+
+        val reads = mutableListOf<String>()
+        PerformanceProbe.counterSink = { stage ->
+            if (stage.startsWith("LocalStatsDb.readLiveSessions.")) reads += stage.substringAfterLast('.')
+        }
+        try {
+            LiveStore.load()
+            check(reads.isEmpty() && LiveStore.canUseRollup(LiveStore.revision()))
+            check(LiveStore.recoverOpen("resume", EPOCH + 5_000)?.id == "resume")
+            check(LiveStore.sessionsForTrack("other").single().finalized)
+            check(reads == listOf("Open", "ByTrack"))
+            check(LiveStore.snapshot().map { it.id } == listOf("history", "resume", "other"))
+            check(reads.last() == "All")
+        } finally {
+            PerformanceProbe.counterSink = null
+        }
+    }
 
     test("v3 compressed streaming backup handles >105,000 events with tamper & truncation detection") {
         isolate(root, "scale-105k")
@@ -201,6 +230,94 @@ fun main(args: Array<String>) {
         check(BackupService.undoRevision() == null)
     }
 
+    test("configuration undo handles repeated batches, conflicts, and cancellation") {
+        checkConfigurationUndo(root.resolve("configuration-undo"))
+    }
+
+    test("schema v2 cold rollups retain exact data and invalidate on changed inputs") {
+        allowLibraryRead()
+        val base = isolate(root, "rollups")
+        Files.createDirectories(base)
+        val db = base.resolve("spw.db")
+        val audio = Files.writeString(base.resolve("visible.mp3"), "synthetic")
+        SqliteDriver.openReadWrite(db).use { connection ->
+            exec(connection, "CREATE TABLE Track (id TEXT PRIMARY KEY, title TEXT, artist TEXT, album TEXT, albumArtist TEXT, duration INTEGER, path TEXT)")
+            exec(connection, "CREATE TABLE Listen (id TEXT PRIMARY KEY, trackId TEXT, startTime INTEGER, duration INTEGER)")
+            connection.prepareStatement("INSERT INTO Track VALUES ('song','歌','歌手','专辑','',10000, ?)").use {
+                it.setString(1, audio.toString())
+                it.executeUpdate()
+            }
+            exec(connection, "INSERT INTO Listen VALUES ('listen','song',$EPOCH,6000)")
+        }
+
+        LocalStatsDb.rollupEpoch(DataFiles.directory())
+        LocalStatsDb.close()
+        SqliteDriver.openReadWrite(LocalStatsDb.databasePath()).use { connection ->
+            listOf("statistics_rollup_snapshot", "canonical_track_totals", "daily_hourly_rollups").forEach {
+                exec(connection, "DROP TABLE IF EXISTS $it")
+            }
+            exec(connection, "PRAGMA user_version = 1")
+        }
+
+        fun reopen() {
+            LiveStore.close()
+            HostDatabase.close()
+            LiveStore.load()
+            StatsStore.initialize(PluginState.pluginPath)
+        }
+        fun cold(expectedHits: Int): StatsData {
+            reopen()
+            var hits = 0
+            PerformanceProbe.counterSink = { if (it == "StatsStore.persistedRollupHit") hits++ }
+            val data = try { StatsStore.load() } finally { PerformanceProbe.counterSink = null }
+            check(data.error == null && hits == expectedHits) { "Expected $expectedHits rollup hits, got $hits, ${data.error}" }
+            return data
+        }
+
+        val originalZone = TimeZone.getDefault()
+        try {
+            val original = cold(0)
+            check(original.playCount("song") == 1 && original.events.single().approximate)
+            val restored = cold(1)
+            check(restored.events == original.events && restored.listens == original.listens &&
+                restored.tracks == original.tracks && restored.dailyMillis == original.dailyMillis &&
+                restored.listeningMillisByTrack() == original.listeningMillisByTrack() &&
+                restored.hourlyMillis.all { (day, hours) -> hours.contentEquals(original.hoursOn(day)) })
+            SqliteDriver.openReadOnly(LocalStatsDb.databasePath()).use { connection ->
+                connection.createStatement().use { statement ->
+                    statement.executeQuery("PRAGMA user_version").use { rows -> check(rows.next() && rows.getInt(1) == 3) }
+                }
+            }
+
+            TimeZone.setDefault(TimeZone.getTimeZone("Asia/Tokyo"))
+            val tokyo = cold(0)
+            check(tokyo.events == original.events && tokyo.hourlyMillis.values.single()[19] == 6_000L)
+            check(cold(1).hourlyMillis.values.single()[19] == 6_000L)
+            Files.delete(audio)
+            check(cold(0).events.isEmpty())
+            Files.writeString(audio, "restored")
+            check(cold(0).events == original.events)
+
+            BackupService.resetStatistics(EPOCH + 3_000L)
+            check(cold(0).events.single().durationMs == 3_000L)
+            check(cold(1).playCount("song") == 0)
+
+            val backup = base.resolve("rollup-import.spwstats.gz")
+            val imported = ListeningEvent("foreign-1", TrackMeta("new", "备份歌", "", "", "", 10_000),
+                listOf(ListeningSpan(EPOCH + 20_000L, 6_000L)), libraryId = UUID.randomUUID().toString())
+            BackupCodec.writeAtomic(backup, BackupBundle(listOf(imported)))
+            BackupService.importFile(backup)
+            check(cold(0).events.any { it.id == imported.id })
+            check(cold(1).events.any { it.id == imported.id })
+            BackupService.undoImport(checkNotNull(BackupService.undoRevision()))
+            check(cold(0).events.none { it.id == imported.id })
+        } finally {
+            TimeZone.setDefault(originalZone)
+            LiveStore.close()
+            HostDatabase.close()
+        }
+    }
+
     test("incremental per-track merge matches cold full merge bit-for-bit") {
         val workshopLoadable = runCatching { allowLibraryRead() }.isSuccess
         if (!workshopLoadable) {
@@ -225,7 +342,7 @@ fun main(args: Array<String>) {
         val base = isolate(root, "incremental")
         Files.createDirectories(base)
         val db = base.resolve("spw.db")
-        DriverManager.getConnection("jdbc:sqlite:${db.toAbsolutePath()}").use { connection ->
+        SqliteDriver.openReadWrite(db).use { connection ->
             connection.autoCommit = false
             exec(connection, "CREATE TABLE Track (id TEXT PRIMARY KEY, title TEXT, artist TEXT, album TEXT, albumArtist TEXT, duration INTEGER)")
             exec(connection, "CREATE TABLE Listen (id TEXT PRIMARY KEY, trackId TEXT, startTime INTEGER, duration INTEGER)")
@@ -275,6 +392,10 @@ fun main(args: Array<String>) {
             ))
             val inc3 = StatsStore.load()
             check(incrementalHits == 3) { "Expected incremental merge on tick 3" }
+            check(LiveStore.snapshot().single { it.id == "play-host-0" }.hostId == "host:${DataFiles.sourceId()}:hl-0")
+            check(StatsStore.load() === inc3 && incrementalHits == 3) {
+                "The incremental snapshot should already cover its own host binding repair"
+            }
 
             // Compare incremental result against a brand-new cold merge
             StatsStore.initialize(PluginState.pluginPath)
@@ -297,6 +418,34 @@ fun main(args: Array<String>) {
             check(inc3.events.associateBy { it.id } == fullReference.events.associateBy { it.id }) {
                 "events mismatch"
             }
+
+            val nextHostStart = EPOCH + 20_000L
+            LiveStore.upsert(LiveSession(
+                id = "play-host-1", trackId = "h-1", startTimeMs = nextHostStart, durationMs = 7_500,
+                title = "宿主歌 1", artist = "歌手", album = "专辑",
+                albumArtist = "", trackDurationMs = 10_000, finalized = true,
+                spans = mutableListOf(ListeningSpan(nextHostStart, 7_500))
+            ))
+            val concurrentStart = EPOCH + 11_000_000L
+            val concurrent = LiveSession(
+                id = "concurrent", trackId = "other", startTimeMs = concurrentStart, durationMs = 6_000,
+                title = "其他歌曲", artist = "歌手", album = "专辑",
+                albumArtist = "", trackDurationMs = 10_000, finalized = false,
+                spans = mutableListOf(ListeningSpan(concurrentStart, 6_000))
+            )
+            // Simulate a playback update after the binding repair is published, while it is being saved.
+            PerformanceProbe.counterSink = { stage ->
+                if (stage == "DataFiles.sourceId" && Thread.currentThread().name == "ListenStats-Storage") {
+                    LiveStore.upsert(concurrent)
+                }
+            }
+            val beforeConcurrent = try { StatsStore.load() } finally { PerformanceProbe.counterSink = null }
+            check(beforeConcurrent.events.none { it.id == "live:concurrent" })
+            val afterConcurrent = StatsStore.load()
+            check(afterConcurrent.events.any { it.id == "live:concurrent" }) {
+                "Publishing a host binding repair must not cache over an unmerged sample"
+            }
+            check(StatsStore.load() === afterConcurrent)
         } finally {
             PerformanceProbe.sink = null
             LiveStore.close()

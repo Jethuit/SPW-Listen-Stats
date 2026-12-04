@@ -11,7 +11,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 suite = sys.argv[1] if len(sys.argv) > 1 else 'data'
-assert suite in ('data', 'ui', 'cover', 'navigation', 'integrity', 'ranking', 'heatmap', 'format', 'astra', 'review', 'details', 'host', 'cache', 'bench', 'analysis', 'shapes', 'clean', 'memory', 'save', 'updates', 'phase1'), 'unknown regression suite'
+assert suite in ('data', 'ui', 'cover', 'navigation', 'integrity', 'ranking', 'heatmap', 'format', 'astra', 'review', 'details', 'host', 'cache', 'bench', 'analysis', 'shapes', 'clean', 'memory', 'save', 'updates', 'phase1', 'fingerprint'), 'unknown regression suite'
 test_name = {'data': 'DataRegressionTest', 'ui': 'UiRegressionTest', 'cover': 'CoverRegressionTest',
              'navigation': 'NavigationRegressionTest', 'integrity': 'DataIntegrityRegressionTest',
              'ranking': 'RankingRegressionTest', 'heatmap': 'HeatmapScaleRegressionTest',
@@ -21,7 +21,8 @@ test_name = {'data': 'DataRegressionTest', 'ui': 'UiRegressionTest', 'cover': 'C
              'bench': 'StatsStorePerformanceBenchmark', 'analysis': 'StatsStorePerformanceAnalysis',
              'shapes': 'StatsMergeShapeAnalysis', 'clean': 'StatsStoreCleanBenchmark',
              'memory': 'HostDatabaseMemoryAnalysis', 'save': 'LiveStoreSaveAnalysis',
-             'updates': 'UpdateCheckerRegressionTest', 'phase1': 'Phase1StorageRegressionTest'}[suite]
+             'updates': 'UpdateCheckerRegressionTest', 'phase1': 'Phase1StorageRegressionTest',
+             'fingerprint': 'AudioFingerprintTest'}[suite]
 spec = importlib.util.spec_from_file_location('builder', ROOT / 'tools/build_plugin.py')
 builder = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(builder)
@@ -39,9 +40,11 @@ classpath = os.pathsep.join(map(str, [kotlin / 'lib/kotlin-stdlib.jar', classes,
                                     ROOT / 'build/tools/spw-host.jar', ROOT / 'build/tools/sqlite-jdbc.jar']))
 java = str(jdk / 'bin/java.exe')
 subprocess.run([java, '-cp', str(kotlin / 'lib/*'), 'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler',
-                '-no-stdlib', '-classpath', classpath, '-jvm-target', '25', '-d', str(scratch),
+                '-no-stdlib', '-classpath', classpath, f'-Xfriend-paths={classes}', '-jvm-target', '25', '-d', str(scratch),
                 str(ROOT / 'tests' / (test_name + '.kt')),
                 *([str(ROOT / 'tests/NavigationTestSupport.kt'), str(ROOT / 'tests/SnapshotRegressionTest.kt')] if suite == 'navigation' else []),
+                *([str(ROOT / 'tests/UndoImportRegressionTest.kt')] if suite == 'phase1' else []),
+                *([str(ROOT / 'tests/FingerprintBridgeRegressionTest.kt')] if suite == 'fingerprint' else []),
                 *([str(ROOT / 'plugin/src/main/kotlin/com/jethuit/spw/listenstats/util/Format.kt')]
                   if suite == 'format' else [])], check=True)
 environment = os.environ.copy()

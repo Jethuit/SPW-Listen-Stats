@@ -40,7 +40,7 @@ object ListeningDetailsCalculator {
         for (event in data.events) {
             val millis = portion(event.spans)
             if (millis <= 0L) continue
-            val id = if (event.libraryId == localLibrary) event.track.id else "${event.libraryId}:${event.track.id}"
+            val id = data.visibleTrackId(event, localLibrary)
             val track = data.tracks[id] ?: event.track.copy(id = id)
             val approximate = (millis - portion(event.observedSpans())).coerceAtLeast(0L)
             val old = totals[id]

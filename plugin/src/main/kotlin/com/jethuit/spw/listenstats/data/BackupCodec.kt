@@ -137,6 +137,7 @@ object BackupCodec {
                 put("library", event.libraryId)
                 put("track", trackJson(event.track))
                 put("approximate", event.approximate)
+                event.audioFingerprint?.takeIf(AudioFingerprint::isSupported)?.let { put("afp", it) }
                 put("aliases", buildJsonArray { event.aliases.sorted().forEach { add(JsonPrimitive(it)) } })
                 put("spans", buildJsonArray {
                     event.spans.forEach {
@@ -225,7 +226,7 @@ object BackupCodec {
             digest.update('\n'.code.toByte())
             when (type) {
                 "event" -> {
-                    val parsed = parseEvent(obj, ids)
+                    val parsed = parseEvent(obj, ids, fingerprintField = true)
                     eventCount++
                     events?.add(parsed)
                 }
@@ -297,7 +298,7 @@ object BackupCodec {
         return BackupBundle(parsed, parseLegacy(legacy["records"]!!.jsonArray, legacy["tracks"]!!.jsonArray))
     }
 
-    private fun parseEvent(obj: JsonObject, ids: MutableSet<String>): ListeningEvent {
+    private fun parseEvent(obj: JsonObject, ids: MutableSet<String>, fingerprintField: Boolean = false): ListeningEvent {
         val id = obj.string("id")
         require(id.isNotBlank() && ids.add(id)) { "会话 ID 重复或为空" }
         val library = obj.string("library")
@@ -324,7 +325,11 @@ object BackupCodec {
         val precise = obj["preciseSpans"]?.jsonArray?.let { parseSpans(it) }
         val aliases = obj["aliases"]!!.jsonArray.map { it.jsonPrimitive.content }.toSet()
         require(aliases.size <= 100 && aliases.all { it.isNotBlank() && it.length <= 500 })
-        return ListeningEvent(id, track, spans, aliases, obj["approximate"]!!.jsonPrimitive.boolean, library, precise)
+        val fingerprint = if (fingerprintField) {
+            (obj["afp"] as? JsonPrimitive)?.contentOrNull?.takeIf(AudioFingerprint::isSupported)
+        } else null
+        return ListeningEvent(id, track, spans, aliases, obj["approximate"]!!.jsonPrimitive.boolean, library, precise,
+            audioFingerprint = fingerprint)
     }
 
     fun encode(bundle: BackupBundle): String {

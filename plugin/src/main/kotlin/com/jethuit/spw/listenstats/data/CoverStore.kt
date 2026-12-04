@@ -3,6 +3,7 @@ package com.jethuit.spw.listenstats.data
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import com.jethuit.spw.listenstats.PluginLog
+import com.jethuit.spw.listenstats.PluginSession
 import com.xuncorp.spw.workshop.api.WorkshopApi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -10,7 +11,6 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Semaphore
@@ -27,7 +27,7 @@ import kotlin.coroutines.coroutineContext
  * The Skia image returned by [Image.makeFromEncoded] is lazy, so drawing into a
  * raster surface is what forces the decode off the UI thread.
  */
-object CoverStore {
+internal class CoverCache(private val scope: CoroutineScope) : AutoCloseable {
     private data class Thumb(val bitmap: ImageBitmap, val bytes: Long)
     private class Request(val result: Deferred<ImageBitmap?>, var waiters: Int = 1)
     private data class FetchResult(val bitmap: ImageBitmap?, val retryMs: Long)
@@ -35,29 +35,29 @@ object CoverStore {
     private val stateLock = Any()
     private val cache = object : LinkedHashMap<String, Thumb>(16, 0.75f, true) {}
     private var cacheBytes = 0L
-    private const val MAX_CACHE_BYTES = 12L * 1024L * 1024L
-    private const val FAILURE_COOLDOWN_MS = 30_000L
-    // Three lanes made the 25-row page wait up to ~390 ms while the API/decode
-    // themselves were mostly under 50 ms. Four is a measured, bounded increase.
-    private const val MAX_PARALLEL_DECODES = 4
+    private companion object {
+        const val MAX_CACHE_BYTES = 12L * 1024L * 1024L
+        const val FAILURE_COOLDOWN_MS = 30_000L
+        // Three lanes made the 25-row page wait up to ~390 ms while the API/decode
+        // themselves were mostly under 50 ms. Four is a measured, bounded increase.
+        const val MAX_PARALLEL_DECODES = 4
+    }
 
     private val failedUntil = LinkedHashMap<String, Long>()
-    private val foreignId = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F-]{27}:")
-    fun canLoad(trackId: String): Boolean = !foreignId.containsMatchIn(trackId)
     fun retryDelayMillis(trackId: String): Long = synchronized(stateLock) {
         failedUntil[trackId]?.let { TimeUnit.NANOSECONDS.toMillis(it - System.nanoTime()).coerceAtLeast(1) }
             ?: FAILURE_COOLDOWN_MS
     }
     private val inflight = HashMap<String, Request>()
-    private var generation = 0L
-    private var requestScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var closed = false
     private val decodeSemaphore = Semaphore(MAX_PARALLEL_DECODES)
 
     suspend fun load(trackId: String, targetPx: Int): ImageBitmap? = withContext(Dispatchers.IO) {
-        if (!canLoad(trackId)) return@withContext null
+        if (!CoverStore.canLoad(trackId)) return@withContext null
         val size = targetPx.coerceIn(16, 256)
         val key = "$trackId@$size"
         val request = synchronized(stateLock) {
+            if (closed) return@withContext null
             cache[key]?.let {
                 CoverDiagnostics.log("cover cache=hit track=$trackId px=$size")
                 return@withContext it.bitmap
@@ -73,15 +73,14 @@ object CoverStore {
                 return@synchronized it
             }
 
-            val requestGeneration = generation
             // Rows share a store-owned fetch; the last departing waiter cancels
             // it so rapid pagination cannot leave obsolete requests queued.
             lateinit var created: Request
-            val result = requestScope.async(start = CoroutineStart.LAZY) {
+            val result = scope.async(Dispatchers.IO, start = CoroutineStart.LAZY) {
                 val result = fetchAndDecode(trackId, size, System.nanoTime())
                 coroutineContext.ensureActive()
                 synchronized(stateLock) {
-                    if (generation == requestGeneration && inflight[key] === created) {
+                    if (inflight[key] === created) {
                         if (result.bitmap != null) {
                             cachePut(key, result.bitmap)
                             failedUntil.remove(trackId)
@@ -116,18 +115,19 @@ object CoverStore {
         }
     }
 
-    fun clear() {
-        val previousScope = synchronized(stateLock) {
-            generation++
+    fun clear() = discard(closing = false)
+
+    override fun close() = discard(closing = true)
+
+    private fun discard(closing: Boolean) {
+        val requests = synchronized(stateLock) {
+            closed = closed || closing
             cache.clear()
             cacheBytes = 0L
             failedUntil.clear()
-            inflight.clear()
-            requestScope.also {
-                requestScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-            }
+            inflight.values.toList().also { inflight.clear() }
         }
-        previousScope.cancel()
+        requests.forEach { it.result.cancel() }
     }
 
     private suspend fun fetchAndDecode(trackId: String, size: Int, requestStart: Long): FetchResult {
@@ -226,7 +226,7 @@ object CoverStore {
             raster.makeImageSnapshot()
         }
 
-    // Caller holds stateLock, including the generation check before committing.
+    // Caller holds stateLock, including the request identity check before committing.
     private fun cachePut(key: String, bitmap: ImageBitmap) {
         val bytes = bitmap.width.toLong() * bitmap.height.toLong() * 4L
         cache.remove(key)?.let { cacheBytes -= it.bytes }
@@ -238,6 +238,27 @@ object CoverStore {
             cacheBytes -= entry.value.bytes
             iterator.remove()
         }
+    }
+}
+
+object CoverStore {
+    private val foreignId = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F-]{27}:")
+    private var standalone: CoverCache? = null
+
+    fun canLoad(trackId: String): Boolean = !foreignId.containsMatchIn(trackId)
+
+    internal fun currentCache(): CoverCache = PluginSession.current?.covers ?: synchronized(this) {
+        standalone ?: CoverCache(CoroutineScope(SupervisorJob() + Dispatchers.IO)).also { standalone = it }
+    }
+
+    suspend fun load(trackId: String, targetPx: Int): ImageBitmap? = currentCache().load(trackId, targetPx)
+
+    fun retryDelayMillis(trackId: String): Long = currentCache().retryDelayMillis(trackId)
+
+    fun clear() {
+        val active = PluginSession.current?.covers
+        if (active != null) active.clear()
+        else synchronized(this) { standalone?.clear() }
     }
 }
 

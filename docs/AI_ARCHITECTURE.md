@@ -1,6 +1,6 @@
 # SPW-Listen-Stats 技术架构参考
 
-本文是 `SPW-Listen-Stats` 的代码级架构参考，供新的 AI 对话、代码审查和 Bug 修复使用。它补充 `docs/AI_MAINTENANCE.md`，重点说明后端数据链路、持久化、宿主 Hook、前端页面、线程模型和故障分流。
+本文是 `SPW-Listen-Stats` 的代码级架构参考，供新的 AI 对话、代码审查和 Bug 修复使用。它补充 `docs/AI_MAINTENANCE.md`，重点说明后端数据链路、持久化、宿主 Hook、前端页面、线程模型和故障分流；后续分阶段改造与待收尾任务见 `docs/ARCHITECTURE_ROADMAP.md`。
 
 本文描述的是当前源码结构和已确认需求。若源码、`docs/REQUIREMENTS.md`、用户当前指令和本文不一致，优先级如下：用户当前指令、根目录 `AGENTS.md`、`docs/REQUIREMENTS.md`、当前源码、本文、历史发布说明。
 
@@ -8,29 +8,31 @@
 
 ```mermaid
 flowchart TD
-    A[SPW 播放回调] --> B[PlaybackTracker]
-    B --> C[PlaybackAccumulator]
-    C --> D[LiveStore]
+    A["SPW 播放回调"] --> B["PlaybackTracker"]
+    B --> C["PlaybackAccumulator"]
+    C --> D["LiveStore (脏行提交)"]
+    D --> DB["LocalStatsDb (listen-stats.db SQLite WAL)"]
 
-    E[宿主 SQLite Listen/Track] --> F[HostDatabase]
-    G[imported.json] --> H[BackupService / BackupCodec]
+    E["宿主 SQLite Listen/Track"] --> F["HostDatabase"]
+    G[".spwstats.gz / .json 备份"] --> H["BackupService / BackupCodec (v1/v2/v3)"]
+    H --> DB
 
-    F --> I[StatsStore]
+    F --> I["StatsStore (冷加载全量 + 播放期单曲增量)"]
     D --> I
     H --> I
-    I --> J[ListeningEvents.union / aggregate]
-    J --> K[StatsData]
+    I --> J["ListeningEvents.union / aggregate"]
+    J --> K["StatsData"]
 
-    K --> L[StatsSnapshotSession]
-    L --> M[StatsWindow]
-    M --> N[OverviewPage]
-    M --> O[RankingPage]
-    N --> P[YearHeatmap / TrendChart]
-    O --> Q[Rankings.index]
+    K --> L["StatsSnapshotSession"]
+    L --> M["ListenStatsApp (StatisticsPage)"]
+    M --> N["OverviewPage"]
+    M --> O["RankingPage"]
+    N --> P["YearHeatmap / TrendChart"]
+    O --> Q["Rankings.index"]
 
-    R[宿主字节码] --> S[HostBytecodeIndex]
-    S --> T[HostUiDiscovery]
-    T --> U[HostUiIntegration / HostUiRuntime]
+    R["宿主字节码"] --> S["HostBytecodeIndex"]
+    S --> T["HostUiDiscovery"]
+    T --> U["HostUiIntegration / HostUiRuntime / HostSaltGlass"]
     U --> M
 ```
 
@@ -45,7 +47,7 @@ flowchart TD
 
 ### 启动
 
-`MainPlugin.start()` 负责：
+`MainPlugin.start()` 创建 `PluginSession`，由该会话负责：
 
 1. 保存插件路径、插件 ID、SPW 版本和插件版本到 `PluginState`。
 2. 初始化 `StatsStore` 和 `PlaybackTracker`。
@@ -59,10 +61,10 @@ flowchart TD
 
 ### 停用
 
-`MainPlugin.stop()` 会：
+`MainPlugin.stop()` 关闭对应的 `PluginSession`，并取消这次启用的根协程：
 
 - 释放宿主 Hook；
-- 关闭 `StatsSnapshots` 和宿主数据库连接；
+- 关闭 `StatsSnapshots`、宿主数据库连接与本地 `LiveStore`（`listen-stats.db`）连接；
 - 取消 `Updates` 后台任务，过期检查结果和提醒回调不得作用于新一次启用；
 - 停止 `PlaybackTracker`；
 - 关闭统计页状态；
@@ -97,21 +99,25 @@ flowchart TD
 - 播放器没有可用当前状态查询时，只能使用启用后观察到的合理位置建立基线。
 - 未知歌曲时长可以记录时间，但不能猜测 50% 播放次数。
 
-`PlaybackTracker.persistSession()` 将变更写入 `LiveStore`。周期性保存仍可能重写完整实时文件；不要在未测量和未验证迁移的情况下改变文件结构。
+`PlaybackTracker.persistSession()` 将变更写入 `LiveStore`，由 `LiveStore` 记录 `pendingDirtyIds` 并向自有 SQLite WAL 数据库 `listen-stats.db` 增量提交脏行事务（`O(1)` 写盘，不再全量重写 JSON）。
 
-### `LiveStore`
+### `LocalStatsDb` 和 `LiveStore`
 
-`LiveStore` 是内存中的 `LinkedHashMap<String, LiveSession>`，同时负责：
+`LocalStatsDb` 管理插件数据目录下的 `listen-stats.db`（开启 `WAL`、`synchronous=NORMAL`、`foreign_keys=ON`，通过 `PRAGMA user_version` 维护表结构版本），包含：
 
-- 读取和保存 `live-sessions.json`；
-- 保存精确 `spans`、会话生命周期和播放位置；
-- 维护宿主行 `hostId`、别名和被拒绝关联；
-- 在统计刷新时把实时会话和宿主历史尝试关联；
-- 在备份导入前过滤已经被本机否定的关联。
+- `meta`：保存本机 `source_id` 及旧版 JSON 迁移标记；
+- `live_sessions`：实时收听会话与精确片段；
+- `import_batches` / `imported_events` / `imported_legacy_hours` / `imported_legacy_tracks`：按批次存储导入备份，外键级联支持多步栈式撤销（LIFO）。
 
-当前文件版本是 v2。v1 读取时会转成近似会话，不能把旧 v1 数据宣称为精确去重结果。
+`LiveStore` 负责：
 
-P0 实现还维护了 `mutationRevision`。它在实时会话、关联状态、存储错误状态或重新加载时变化，用于判断统计合并缓存是否失效。
+- 首次启动时自动从旧版 `live-sessions.json`（兼容 v1/v2）无损迁移进 `listen-stats.db`，磁盘上的旧 JSON 文件原地保留不删除；
+- 启动只读取 SQLite 会话序号上界，按需查询未结束的会话、有拒绝关联的会话及指定曲目。首次全量合并时才载入完整记录；
+- 维护精确 `spans`、会话生命周期、播放位置、宿主行 `hostId`、别名和 `rejectedHostIds`；
+- 跟踪每个 `mutationRevision` 修改的 `trackId` 集合（`changedTracksSince`），供 `StatsStore` 在播放期间执行单曲级增量合并；
+- 在统计刷新时将实时会话与宿主历史关联（全量 `merge` 与单曲 `matchAndBuildTrackLiveEvents` 保持相同规则），并在备份导入前过滤本机已否定的关联。
+
+`AudioFingerprint.kt` 对音频有效载荷采样（跳过 MP3 ID3v1/v2/APEv2、FLAC 元数据块和 MP4 非 `mdat` 区）。首轮统计预读完成后，`TrackFingerprintIndex` 在会话后台逐个读取文件，并在 SQLite v3 缓存结果。`TrackIdentityBridge` 根据完整曲库快照、唯一指纹和时长校验为展示层找回曲目。旧曲库 ID、原始事件和精确片段继续用于导出，v3 事件可携带可选的 `afp` 字段。
 
 ### `HostDatabase`
 
@@ -121,7 +127,7 @@ P0 实现还维护了 `mutationRevision`。它在实时会话、关联状态、�
 - `data_version`；
 - `rowid` 是否可用；
 - 有效 `ListenEntry`；
-- 原始行校验信息 `rawRows`；
+- 原始行每 1024 行的 64 位校验摘要；
 - 行数、最大 rowid、时长和起始时间汇总；
 - 关联歌曲元数据；
 - 最近构建的 `StatsData`。
@@ -131,11 +137,11 @@ P0 实现还维护了 `mutationRevision`。它在实时会话、关联状态、�
 1. 首次读取全量扫描 `Listen`。
 2. 后续读取先比较连接级 `PRAGMA data_version`。
 3. 无变化时复用已构建的数据对象。
-4. 可证明为追加时读取新增 rowid，并检查最近窗口和汇总值。
+4. 复核旧前缀的分块摘要，并重读靠近末尾的完整块及新增行。
 5. 发现删除、旧行编辑、时间回退、rowid 不连续或并发提交时回退到全量读取。
 6. 只查询历史记录实际引用的 `Track` 元数据。
 
-`HostDatabase.buildData()` 会按起始时间排序，按需要计算日／小时分布和宿主侧有效播放次数。`StatsStore` 当前读取时使用 `aggregate = false`，最终统计聚合由 `LiveStore.merge()` 和 `ListeningEvents.aggregate()` 完成。
+`HostDatabase.buildData()` 会按起始时间排序，按需要计算日／小时分布和宿主侧有效播放次数。`StatsStore` 读取时使用 `aggregate = false`。跨重启命中预聚合时仍校验宿主行及曲目元数据摘要，跳过事件合并和时段聚合。未命中时由 `LiveStore.merge()` 和 `ListeningEvents.aggregate()` 计算。
 
 ### `ListeningEvents`
 
@@ -163,33 +169,29 @@ P0 实现还维护了 `mutationRevision`。它在实时会话、关联状态、�
 
 持久化文件通常位于插件数据目录：
 
-- `live-sessions.json`：实时会话；
-- `imported.json`：已导入备份的合并结果；
-- `source-id.txt` / `source-id.backup.txt`：本机来源身份；
+- `listen-stats.db`：实时会话与导入批次主存储（SQLite WAL）；
+- `live-sessions.json` / `imported.json`：旧版遗留文件（首次迁移后原地保留作为只读备份）；
+- `source-id.txt` / `source-id.backup.txt`：本机来源身份（另在 `listen-stats.db` 的 `meta` 表冗余保存）；
 - `status.log`：诊断信息。
 
-`BackupService` 负责文件选择、覆盖确认、后台读写、日志和导入后刷新。`BackupCodec` 负责版本、校验、编码、解码和旧 v1 汇总兼容。
+`BackupService` 负责文件选择、覆盖确认、后台读写、旧版 `imported.json`（含旧撤回槽）自动迁移、批次撤销（配置页按钮触发 `MainPlugin.undoLastImport`）和日志。`BackupCodec` 默认导出流式 GZIP 压缩的 `v3` JSON Lines 格式（`.spwstats.gz`，带尾部流式 SHA-256 与计数校验，无 10 万条／32MB 硬上限；选 `.json` 后缀时输出未压缩 `v3` 文本），导入同时兼容 `v1`、`v2`、`v3`。
 
 导入规则：
 
-- 新版会话使用身份和事件片段去重；
-- 旧 v1 只保留按小时和次数取较大值的保守结果；
+- `v2` / `v3` 会话使用身份和事件片段去重，按导入批次存入 `listen-stats.db`，支持多步逐次撤销；
+- 旧 `v1` 只保留按小时和次数取较大值的保守结果；
 - 导入不能恢复本机已经否定的错误宿主关联；
 - 当前曲库元数据优先，备份只补空字段；
-- 文件损坏时保留原文件，不能用空数据覆盖历史。
+- 文件损坏或尾部校验不通过时拒绝导入，不破坏已有数据库记录。
 
-P0 的备份版本指纹使用路径、修改时间、大小和文件身份；导入文件变化会使合并快照失效。
+### `StatsStore`、`StatsSnapshots` 与增量合并
 
-### `StatsStore`、`StatsSnapshots` 和 P0
+`StatsStore.load()` 读取宿主数据后合并实时会话与已导入批次：
 
-`StatsStore.load()` 读取宿主数据后调用 `BackupService.mergeWithLive()`。P0 在这一级缓存最终合并后的 `StatsData`，缓存命中条件包括：
-
-- 宿主 `StatsData` 对象仍然是本次启用会话中的同一对象；
-- 备份版本没有变化；
-- `LiveStore.mutationRevision` 没有变化；
-- 宿主、实时和导入事件的歌曲文件可见性指纹没有变化。
-
-缓存命中不会重新运行 `LiveStore.merge()`、`ListeningEvents.union()` 或 `aggregate()`，也不会改变 `loadedAt`，因此排行榜索引可以复用。
+- **完全命中复用**：当宿主 `StatsData` 对象身份、备份版本、`LiveStore.revision()`、时区和源文件可见性均未变化时，直接返回缓存的 `StatsData`（保持 `loadedAt` 稳定，排行索引无需重建）。
+- **跨重启复用**：SQLite v2 缓存规范曲目累计、日／小时汇总及压缩的规范事件。命中需匹配宿主摘要、本地持久化修订、来源 ID、时区规则、统计起点和已检查路径的可见性。明细及导出按需解压同一快照的事件。
+- **播放期单曲增量合并（`applyIncrementalUpdate`）**：当仅少量实时曲目发生变化（`changedTracksSince` 返回不超过 8 首且无跨曲导入别名）时，通过惰性构建的 `TrackIndex` 仅重新匹配与聚合变更曲目，并对受影响自然日／小时做差值更新，结果与冷全量合并保持一致。
+- **全量回退**：宿主历史、备份、统计起点变化，或涉及跨曲别名及跨库重绑时，自动执行完整合并。
 
 `StatsSnapshotSession` 负责：
 
@@ -230,20 +232,22 @@ Issue #7 已授权引入 `HostTargetCache`：仅保存方法、字段及调用�
 - `HostBackButton` / `HostNavigatorBridge`：处理返回优先级、播放器展开和上层弹窗。
 
 `StatsNavigationHooks` 另保留本次启用的一条前进恢复记录：明确返回关闭统计时记录当前 Binding、宿主页对象身份和宿主前进项快照；`HostUiBridge.forwardHistory()` 仅在 Navigator 声明的非静态 java.util.List 字段唯一且可访问时读取副本，不写栈，不缓存这个运行期列表。前进到原位置并且宿主前进项身份／顺序均匹配时，消费插件这一层虚拟前进步骤，仍经 `StatsSnapshots.prepareOpen` 和 priority-80 等离开保护后由 priority-50 请求确认打开；进入时清除恢复记录。宿主进一步回退／前进、播放器前进项保持原顺序，新接受的 navigate／replace、强制关闭、停用和重新绑定清除记录。动画关闭时仅重置可见性，不能把一次正常返回误当强制清理而丢掉恢复记录；旧退出 ticket 不影响恢复。前进无操作通过路由、上层覆盖和前进快照共同判断，不能仅凭 forward 方法返回就关闭统计。范围限制与实机状态见 REQUIREMENTS；回归入口 NavigationRegressionTest 的 checkStatisticsForwardRestore。
-- `StatsHostState`：维护统计页可见性、关闭票据、转场状态和宿主内容隔离。
+- `StatsNavigationStateMachine`：以纯 Kotlin 状态与事件处理打开准备、离开保护、返回、覆盖退出和弹簧完成。宿主 Hook 负责路线和会话身份校验，`StatsHostState` 将状态提供给 Compose。
 
 统计页不是宿主原生 NavDisplay 路由，而是在现有内容层中组合。因此不能宣称它拥有完整原生路由生命周期或预测返回能力。直接切到真实宿主页面时，必须让宿主导航链先被接受，再开始统计页覆盖退出。
 
 ### Compose 页面结构
 
-`StatsWindow` 是页面外壳，负责：
+`ListenStatsApp`（位于 `StatisticsPage.kt`）是页面外壳，负责：
 
 - 初始快照和刷新循环；
 - 概览／排行页面切换；
 - 页面动画开关和退出状态；
-- 备份菜单；
+- 右上角备份菜单（导入／导出；“撤销上次导入”位于宿主插件配置页）与 SPW 1.20 `HostSaltGlass` 毛玻璃源提供；
 - 日期范围、排行榜模式和搜索状态；
 - 失败时保留上一次成功数据。
+
+`StatsViewModel` 在启用会话中维护页面交互状态。Compose 转发筛选、排行和弹窗动作，从同一 `StateFlow` 读取选择。偏好编辑在短暂防抖后批量保存，关闭页面或停止会话时提交待写批次。
 
 概览页主要由：
 
@@ -263,7 +267,9 @@ Issue #7 已授权引入 `HostTargetCache`：仅保存方法、字段及调用�
 
 歌曲榜的加号使用固定 42dp 操作列，34dp 按钮和宿主 `ic_add` 的 20dp 图标（缺失时回退自有矢量）；行悬停或按钮键盘聚焦时显示，鼠标点击焦点不使图标在移出后残留，退出时移除交互，表头预留空列。`tableWidths(songActions = true)` 仅对歌曲榜启用，不改变明细／歌手／专辑榜。`HostSongPlayback.enqueueNext` 与双击播放共用歌曲查询、文件和会话／权限校验，但单独准备 `addToPlayNext(enum, PiscesMediaItem[])`，按唯一签名确定枚举类型并用 `AfterLastAdded` 名称选择，既不写死混淆字段也不按 ordinal 猜测；不调用 `prepare`、`play` 或替换整个队列。`SongQueueRequests` 在当前排行上下文内串行处理点击，失败后继续处理下一首，上下文变化或卸载时取消活动与排队请求，避免照搬双击播放的后一次取消前一次策略。宿主自行处理去重和空队列启动；提交返回不等于异步队列已经更新。
 
-`QueueNotificationHooks` 后台逐层读取控制器、服务和队列协程的类资源以确定实际 `invokeSuspend`、歌曲数组字段及成功提示调用，不写死混淆名，也不把新增目标保存入既有缓存。`HostUiBridge` 反射准备此可选组，`MainPlugin` 通过原有 Hook 所有权机制在 EDT 安装／释放；组内失败须回滚，回滚不完整向外传播并保留句柄。只有本插件新建并提交的歌曲对象被弱身份标记，协程分段执行时用线程范围筛选同一成功提示方法；挂起／跨线程恢复与嵌套其他队列调用分别还原范围，完成／异常移除标记，不按提示文字或时间窗口全局静音。失败时停止该加号操作并提示，保留错误及其他宿主提示。
+`QueueNotificationHooks` 复用 `HostBytecodeIndex` 发现控制器、服务和队列协程的 `invokeSuspend`、歌曲数组字段及成功提示调用。宿主目标缓存格式 4 保存队列描述符或结构降级原因。`HostUiBridge` 反射准备此可选组，`PluginSession` 通过现有 Hook 所有权机制在 EDT 安装和释放。注册失败时回滚，回滚不完整时保留句柄并上报。只有本插件提交的歌曲对象被弱身份标记，协程分段执行时用线程范围筛选同一成功提示方法。静默 Hook 未就绪时，插播使用宿主原生成功提示。
+
+`HostCapabilitySnapshot` 为诊断和归档契约测试提供统一字段，覆盖结构发现、单曲播放、插播、静默通知和毛玻璃。
 
 右上齿轮由 `SettingsButton` 提供，位于备份与关于之间，使用宿主 `ic_settings`（缺失时自有矢量）。`StatsNavigationHooks.openConfiguration` 构造携带本插件 ID 的宿主 `ScreenRoute.ModConfigContent`，完整通过已有导航链，接受后才关闭统计；不直接修改导航栈或另开窗口。真实接入／拒绝导航回归见 `NavigationRegressionTest`。
 
@@ -275,7 +281,9 @@ Issue #7 已授权引入 `HostTargetCache`：仅保存方法、字段及调用�
 
 `DisplayPreferences` 的 `overviewLatinDurationUnits` 与 `detailLatinDurationUnits` 是独立的布尔配置，缺失／类型错误均回退 false。由既有后台偏好读取、快照交接与刷新路径更新，OverviewPage 将前者传给累计／小结、YearHeatmap、TrendChart；后者传给 ListeningDetailsExpansion，StatsWindow 同时将后者传给 RankingPage。`util/Format.kt` 的纯格式函数接收显式单位参数，默认保留中文；只替换 h/m/s 单位，不改变分钟舍入或完整秒截断。图表和热力图 tooltip 的 remember 键包含单位选择，避免显示旧格式；该设置不进入曲线几何／静态像素缓存的键，不重建排行索引。相关轻量检查见时长格式与配置读取回归。
 
-- `Theme.kt` / `Components.kt` / `Shapes.kt` / `StatsText.kt`：颜色、字体、卡片和控件；
+- `Theme.kt` / `Components.kt` / `Shapes.kt` / `StatsText.kt`：颜色、字体、卡片、菜单和控件；
+- `HostSaltGlass.kt`：通过 `MethodHandles` 反射桥接 SPW 1.20+ SaltUI `PopupBackdrop` 与 `PopupMenuMaterial.Glass`（在 SPW 1.19 或独立窗口层下自动回退 `Surface`）；
+- `AboutDialog.kt` / `DateRangeDialog.kt`：基于 Compose `Dialog` 的关于与自定义日期范围弹窗（内部将 `LocalStatsGlassSource` 置空）；
 - `PageMotion.kt`：内部页面和主体切换动画；
 - `StatsOverlay.kt` / `StatsPlaceholder.kt`：覆盖层、错误和空状态；
 - `HostAppearance.kt` / `HostFont.kt`：宿主外观和字体读取；
@@ -342,7 +350,7 @@ py -3.12 tests/run-data-tests.py analysis
 
 ### 入口位置切换
 
-`StatsEntryPlacement` 为每次启用维护一个后台设置读取会话，750 毫秒读取 `Prefs.sidebarEntry()`，以会话身份拦截过期发布，驱动顶部与侧栏入口互斥显示；缺失入口时显示另一可用入口。`StatsSidebarEntry` 使用结构发现的 route 访问器调用点追加原生 `SidebarItemLayout`，仅对 MusicLibrary 绘制。`HostSidebarTargets` 随宿主目标缓存保存，格式为 3；注册和释放仍由现有 Hook 句柄管理，不在切换开关时重新注册。详见 `docs/ENTRY_PLACEMENT.md`。
+`StatsEntryPlacement` 为每次启用维护一个后台设置读取会话，每 750 毫秒读取 `Prefs.sidebarEntry()`，以会话身份拦截过期发布。顶部与侧栏入口互斥显示，缺失时使用另一可用入口。`StatsSidebarEntry` 使用结构发现的 route 访问器调用点追加原生 `SidebarItemLayout`，仅对 MusicLibrary 绘制。`HostSidebarTargets` 随宿主目标缓存保存。入口偏好变化复用已安装的 Hook。详见 `docs/ENTRY_PLACEMENT.md`。
 
 `HostSidebarSelection` 为侧栏样式 Provider 的独立调用点准备反射能力；统计页可见且侧栏入口启用时提供未选中样式副本，覆盖原路由、歌单和原生样式扩展行的残留高亮。`StatsSidebarButton` 在自身局部恢复原样式。选择抑制和追加入口为同一回滚组，停用与组件卸载时恢复原 Provider；共享样式对象、宿主导航历史和原点击回调保持原值。
 

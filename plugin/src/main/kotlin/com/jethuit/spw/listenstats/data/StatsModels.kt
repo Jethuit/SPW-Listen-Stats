@@ -38,7 +38,8 @@ data class StatsData(
     val importedRevision: Long? = null,
     val missingHostTrackIds: Set<String> = emptySet(),
     val statisticsStart: Long = 0,
-    internal val trackDurations: Map<String, Long> = emptyMap()
+    internal val trackDurations: Map<String, Long> = emptyMap(),
+    internal val bridgedTrackIds: Map<String, String> = emptyMap()
 ) {
     // Each published instance, including copies with a warning or error, has its own UI cache key.
     internal val snapshotIdentity = Any()
@@ -68,12 +69,14 @@ data class StatsData(
         if (trackDurations.isNotEmpty()) return trackDurations
         if (events.isNotEmpty()) {
             val sourceId = DataFiles.sourceId()
-            return events.groupingBy { event ->
-                if (event.libraryId == sourceId) event.track.id else "${event.libraryId}:${event.track.id}"
-            }.fold(0L) { total, event -> total + event.durationMs }
+            return events.groupingBy { visibleTrackId(it, sourceId) }
+                .fold(0L) { total, event -> total + event.durationMs }
         }
         return listens.groupingBy { it.trackId }.fold(0L) { total, listen -> total + listen.durationMs }
     }
+
+    internal fun visibleTrackId(event: ListeningEvent, localLibrary: String): String =
+        bridgedTrackIds[event.id] ?: event.scopedTrackId(localLibrary)
 
     fun rankedTracks(query: String = ""): List<RankedTrack> {
         val needle = query.trim().lowercase()

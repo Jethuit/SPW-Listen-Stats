@@ -24,16 +24,22 @@ data class HostMethod(val owner: String, val name: String, val descriptor: Strin
 
 data class HostField(val owner: String, val name: String, val descriptor: String)
 data class HostMethodBody(val method: HostMethod, val access: Int,
-    val calls: List<HostMethod>, val fields: List<HostField>, val composeTrace: String? = null) {
+    val calls: List<HostMethod>, val fields: List<HostField>, val composeTrace: String? = null,
+    val staticCalls: List<HostMethod> = emptyList(), val constructedTypes: List<String> = emptyList()) {
     val isStatic: Boolean get() = access and Opcodes.ACC_STATIC != 0
     val isPublic: Boolean get() = access and Opcodes.ACC_PUBLIC != 0
 }
 
-class HostBytecodeIndex(val methods: List<HostMethodBody>, val fields: List<HostField>) {
+data class HostQueueClassShape(val parent: String?, val isEnum: Boolean, val instanceFields: List<HostField>)
+
+class HostBytecodeIndex(val methods: List<HostMethodBody>, val fields: List<HostField>,
+                        val queueClasses: Map<String, HostQueueClassShape> = emptyMap()) {
     private val bodies = methods.associateBy { it.method }
     fun body(method: HostMethod): HostMethodBody? = bodies[method]
 
     companion object {
+        internal const val SUSPEND_LAMBDA = "kotlin/coroutines/jvm/internal/SuspendLambda"
+
         /** Class resources still identify the host when its loader omits CodeSource.location. */
         fun source(host: Class<*>): Path {
             val location = host.protectionDomain?.codeSource?.location
@@ -62,19 +68,40 @@ class HostBytecodeIndex(val methods: List<HostMethodBody>, val fields: List<Host
         fun read(source: Path): HostBytecodeIndex {
             val methods = mutableListOf<HostMethodBody>()
             val fields = mutableListOf<HostField>()
+            val queueClasses = mutableMapOf<String, HostQueueClassShape>()
             fun parse(bytes: ByteArray) {
                 check(!Thread.currentThread().isInterrupted) { "Host discovery cancelled" }
                 val pool = bytes.toString(Charsets.ISO_8859_1)
-                if (!pool.contains("androidx/compose/runtime/") &&
-                    !pool.contains("androidx/navigation3/runtime/NavBackStack") &&
-                    !pool.contains("androidx/navigation3/runtime/NavKey")) return
-                ClassReader(bytes).accept(object : ClassVisitor(Opcodes.ASM9) {
+                val queueBody = pool.contains("com/xuncorp/pisces/PiscesMediaItem")
+                val composeBody = pool.contains("androidx/compose/runtime/") ||
+                    pool.contains("androidx/navigation3/runtime/NavBackStack") ||
+                    pool.contains("androidx/navigation3/runtime/NavKey")
+                if (!composeBody && !queueBody && !pool.contains("java/lang/Enum") && !pool.contains(SUSPEND_LAMBDA)) return
+                val reader = ClassReader(bytes)
+                if (!composeBody && !queueBody) {
+                    val isEnum = reader.access and Opcodes.ACC_ENUM != 0
+                    val parent = reader.superName
+                    if (isEnum || parent == SUSPEND_LAMBDA) {
+                        queueClasses[reader.className] = HostQueueClassShape(parent, isEnum, emptyList())
+                    }
+                    return
+                }
+                reader.accept(object : ClassVisitor(Opcodes.ASM9) {
                     private lateinit var owner: String
+                    private var parent: String? = null
+                    private var isEnum = false
+                    private val instanceFields = if (queueBody) mutableListOf<HostField>() else null
                     override fun visit(version: Int, access: Int, name: String, signature: String?,
-                        superName: String?, interfaces: Array<out String>?) { owner = name }
+                        superName: String?, interfaces: Array<out String>?) {
+                        owner = name
+                        parent = superName
+                        isEnum = access and Opcodes.ACC_ENUM != 0
+                    }
                     override fun visitField(access: Int, name: String, descriptor: String,
                         signature: String?, value: Any?): FieldVisitor? {
-                        fields += HostField(owner, name, descriptor)
+                        val field = HostField(owner, name, descriptor)
+                        fields += field
+                        if (access and Opcodes.ACC_STATIC == 0) instanceFields?.add(field)
                         return null
                     }
                     override fun visitMethod(access: Int, name: String, descriptor: String,
@@ -82,6 +109,8 @@ class HostBytecodeIndex(val methods: List<HostMethodBody>, val fields: List<Host
                         val calls = mutableListOf<HostMethod>()
                         val reads = mutableListOf<HostField>()
                         val method = HostMethod(owner, name, descriptor)
+                        val staticCalls = if (queueBody) mutableListOf<HostMethod>() else null
+                        val constructed = if (queueBody) mutableListOf<String>() else null
                         return object : MethodVisitor(Opcodes.ASM9) {
                             private var lastConstant: String? = null
                             private var composeTrace: String? = null
@@ -91,15 +120,26 @@ class HostBytecodeIndex(val methods: List<HostMethodBody>, val fields: List<Host
                                 descriptor: String, isInterface: Boolean) {
                                 if (owner == "androidx/compose/runtime/ComposerKt" && name == "traceEventStart")
                                     composeTrace = lastConstant
-                                calls += HostMethod(owner, name, descriptor)
+                                val called = HostMethod(owner, name, descriptor)
+                                calls += called
+                                if (opcode == Opcodes.INVOKESTATIC) staticCalls?.add(called)
+                            }
+                            override fun visitTypeInsn(opcode: Int, type: String) {
+                                if (opcode == Opcodes.NEW) constructed?.add(type)
                             }
                             override fun visitFieldInsn(opcode: Int, owner: String, name: String, descriptor: String) {
                                 if (opcode == Opcodes.GETFIELD || opcode == Opcodes.GETSTATIC)
                                     reads += HostField(owner, name, descriptor)
                             }
                             override fun visitEnd() {
-                                methods += HostMethodBody(method, access, calls, reads, composeTrace)
+                                methods += HostMethodBody(method, access, calls, reads, composeTrace,
+                                    staticCalls.orEmpty(), constructed.orEmpty())
                             }
+                        }
+                    }
+                    override fun visitEnd() {
+                        if (queueBody || isEnum || parent == SUSPEND_LAMBDA) {
+                            queueClasses[owner] = HostQueueClassShape(parent, isEnum, instanceFields.orEmpty())
                         }
                     }
                 }, ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES)
@@ -115,7 +155,7 @@ class HostBytecodeIndex(val methods: List<HostMethodBody>, val fields: List<Host
                         jar.getInputStream(entry).use { parse(it.readBytes()) }
                 }
             }
-            return HostBytecodeIndex(methods, fields)
+            return HostBytecodeIndex(methods, fields, queueClasses)
         }
     }
 }

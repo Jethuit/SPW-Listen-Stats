@@ -3,7 +3,6 @@
 package com.jethuit.spw.listenstats.ui
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -13,7 +12,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.requiredSize
@@ -21,6 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -39,14 +38,13 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
-import androidx.compose.ui.input.pointer.PointerEventType
-import androidx.compose.ui.input.pointer.onPointerEvent
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.jethuit.spw.listenstats.ui.StatsText as Text
 import com.jethuit.spw.listenstats.util.formatDay
 import java.time.LocalDate
@@ -96,54 +94,38 @@ fun DateRangeDialog(
 
     LaunchedEffect(Unit) { runCatching { rootFocus.requestFocus() } }
 
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        val dialogWidth = minOf(600.dp, maxWidth - 32.dp).coerceAtLeast(280.dp)
-        val dialogMaxHeight = (maxHeight - 32.dp).coerceAtLeast(0.dp)
-        // Match the About dialog: dimming must not change with hover or press state.
-        Surface(modifier = Modifier.fillMaxSize()
-            .focusProperties { canFocus = false }
-            .pointerInput(onCancel) { detectTapGestures { onCancel() } },
-            color = Color.Black.copy(alpha = 0.28f)) {}
-        Box(
-            Modifier
-                .fillMaxSize()
-                .onPreviewKeyEvent { event ->
-                    if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                    when (event.key) {
-                        Key.Escape -> {
+    Dialog(
+        onDismissRequest = onCancel,
+        properties = DialogProperties(
+            dismissOnBackPress = true,
+            dismissOnClickOutside = true,
+            usePlatformDefaultWidth = false
+        )
+    ) {
+        CompositionLocalProvider(LocalStatsGlassSource provides null) {
+            Surface(
+                modifier = Modifier
+                    .padding(16.dp)
+                    .widthIn(min = 280.dp, max = 600.dp)
+                    .fillMaxWidth()
+                    .onPreviewKeyEvent { event ->
+                        if (event.type == KeyEventType.KeyDown && event.key == Key.Escape) {
                             onCancel()
                             true
-                        }
-                        else -> false
+                        } else false
                     }
-                },
-            contentAlignment = Alignment.Center
-        ) {
-            Box(
-                Modifier
-                    .width(dialogWidth)
-                    .heightIn(max = dialogMaxHeight)
                     // A non-focusable focus target groups the dialog's children.
                     // The host does not expose foundation.focusGroup to Kotlin.
                     .focusProperties {
                         canFocus = false
                         onExit = { cancelFocusChange() }
                     }
-                    .focusTarget()
+                    .focusTarget(),
+                shape = AppShape(14.dp),
+                color = colors.background,
+                border = BorderStroke(1.dp, SolidColor(colors.line)),
+                shadowElevation = 16.dp
             ) {
-                Surface(
-                    modifier = Modifier.matchParentSize(),
-                    shape = AppShape(14.dp),
-                    color = colors.background,
-                    border = BorderStroke(1.dp, SolidColor(colors.line))
-                ) {}
-                Box(
-                    Modifier
-                        .matchParentSize()
-                        .onPointerEvent(PointerEventType.Press) { event ->
-                            event.changes.forEach { it.consume() }
-                        }
-                )
                 Column(Modifier.verticalScroll(rememberScrollState()).padding(20.dp)) {
                     Text(
                         "自定义日期范围",
