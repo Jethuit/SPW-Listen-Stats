@@ -6,7 +6,7 @@ SPW 1.19 和 1.20 测试版共用一个安装包。构建时将随包 Salt UI �
 
 启动时验证关键 UI 类的来源和方法签名，再注册统计界面 Hook。检查失败时可以在插件配置查看诊断，公开的播放记录回调继续运行。
 
-SPW 1.20.0 的不同构建可能使用不同的 Salt UI 毛玻璃接口。开发包 `1.0.1-dev.1` 根据宿主的样式工厂签名选择 `PopupMenuMaterial.Glass` 或 `GlassEffect.Regular`。写入诊断日志可查看实际匹配的 `glassStyle`。
+SPW 1.20.0 的不同构建可能使用不同的 Salt UI 毛玻璃接口。插件根据宿主的样式工厂签名选择 `PopupMenuMaterial.Glass` 或 `GlassEffect.Regular`。写入诊断日志可查看实际匹配的 `glassStyle`。
 
 ## 发包检查
 
