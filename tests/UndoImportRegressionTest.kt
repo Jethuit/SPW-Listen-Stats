@@ -21,6 +21,14 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Instant
 
+fun main(args: Array<String>) {
+    try {
+        checkConfigurationUndo(Path.of(args.single()))
+    } finally {
+        LiveStore.close()
+    }
+}
+
 fun checkConfigurationUndo(root: Path) = runBlocking {
     Files.createDirectories(root)
     PluginState.pluginPath = root.resolve("workshop/plugins/listenstats").toString()

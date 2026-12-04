@@ -1,6 +1,6 @@
 # SPW-Listen-Stats 新一代架构演进与执行路线图
 
-本文是面向后续编码 AI 代理的分阶段重构与收尾执行规范。它承接已完成落地的 **Phase 1（SQLite WAL 脏行持久化、`v3` 流式压缩备份、播放期单曲增量合并、队列插播降级解耦、纯本机音频指纹底座）**，明确当前未完结收尾项（Stage 0）与后续结构化重塑任务（Stage 1～Stage 4）。
+本文承接 **Phase 1（SQLite WAL 脏行持久化、`v3` 流式压缩备份、播放期单曲增量合并、队列插播降级解耦、纯本机音频指纹底座）**，记录 Stage 0～5 的架构改造、收尾要求和验证结果。
 
 开始任何代码修改前，请按顺序核对：根目录 `AGENTS.md` → `docs/REQUIREMENTS.md` → `docs/AI_ARCHITECTURE.md` → 本文对应章节。
 
@@ -13,6 +13,7 @@
 | Stage 2 | `0.5.5-dev.21` | 编译、导航状态组合、界面状态、播放完整性、数据和包结构检查通过。 |
 | Stage 3 | `0.5.5-dev.22` | 指纹采样、SQLite v3、备份往返、跨库唯一匹配、歧义保留、时段明细和包结构检查通过。 |
 | Stage 4 | `0.5.5-dev.23` | Gradle 编译、JUnit、队列通知和包结构检查通过。SPW 1.19.0、1.19.3、1.20.0 均通过 PF4J 隔离归档契约及离屏渲染检查。 |
+| Stage 5 | `0.5.5-dev.24` | 5 组 JUnit 通过，覆盖首轮预读命中认亲预聚合、文件戳失效、单曲增量与冷全量一致。包结构和 SPW 1.19.0、1.19.3、1.20.0 隔离归档契约复验通过。 |
 
 ---
 
@@ -116,3 +117,28 @@ Phase 1 已解决“听歌写盘 `O(N)` 写放大”与“播放期刷新全量�
 2. **引入标准 Gradle 构建与多宿主归档契约测试**：
    - 在保留现有打包产物结构（`classes/` + `lib/` + UTF-8 70 字节折行 `MANIFEST.MF`）与“严禁覆盖已存在 `.spmod` 包”检查的前提下，补齐标准 `build.gradle.kts`（Kotlin JVM + 官方 `org.jetbrains.kotlin.plugin.compose`），恢复增量编译、IDE 符号索引与 JUnit 测试运行能力；
    - 建立针对本地归档宿主（如 `1.19.0`、`1.19.3`、`1.20.0`）的自动化只读契约测试，在隔离 PF4J 类加载器中一次性核验全部字节码发现规则、反射签名与离屏首帧绘制。
+
+---
+
+## Stage 5：发版前收尾补漏（解除 Stage 1/3 互斥与补齐测试挂接）
+
+代码审查确认 Stage 0～4 主体功能已到位，正式发版前需完成以下两项收尾修复（使用新的递增 `-dev.*` 版本号，不得覆盖已有开发包）：
+
+### 5.1 解除音频指纹认亲（Stage 3）与预聚合／增量刷新（Stage 1）之间的互斥退化
+- **现状问题**：
+  1. **首屏缺失已缓存指纹导致二次全量重算与跳变**：`PluginSession.open()`（`PluginSession.kt`）在 `snapshotPreload.awaitInitialRead()` 完成后才启动 `fingerprints.start(...)`。即使 `listen-stats.db` 中已存有上次计算好的 `track_fingerprints`，每次启动预读时 `fingerprints` 仍为 `null`，导致跨库／挪盘歌曲在首帧处于未认亲状态，几秒后后台扫描发布 `Snapshot` 时又使 `sameFingerprintIndex` 失效，触发第二次全量合并。
+  2. **存在认亲记录时 `StatisticsRollups` 被禁用且未保存 `bridgedTrackIds`**：`StatsStore.kt` 当前通过 `bridge?.hasFileEvidence != true` 阻止了任何含路径／指纹证据场景的预聚合落盘，且 `StatisticsRollups.Snapshot` 未持久化 `StatsData.bridgedTrackIds`（`ListeningDetailsCalculator` 与 `visibleTrackId` 依赖该映射）。
+  3. **存在任意认亲历史时播放期单曲增量合并全部失效**：`StatsStore.kt` 当前要求 `cached.preLegacyData.bridgedTrackIds.isEmpty()` 才允许进入 `applyIncrementalUpdate`，导致只要用户历史中有哪怕 1 首通过指纹认亲的旧歌，播放任何普通歌曲时每 5 秒刷新都会退回全量合并。
+- **执行方案**：
+  1. **首屏快读已缓存指纹**：在首次统计预读前，若 `listen-stats.db` 已存在 `track_fingerprints`，先快速校验已缓存条目（对比当前宿主 `Track` 表与缓存文件戳，不阻塞等待未缓存新文件的磁盘采样）以生成初始指纹快照参与首屏预读与 `rollupKey` 计算；未命中的新音频文件继续由后台协程补齐采样。
+  2. **持久化 `bridgedTrackIds` 与已观测文件校验**：递增 `StatisticsRollups.Key` 格式版本号，将 `bridgedTrackIds` 及指纹桥接实际依赖的本地文件戳写入 `StatisticsRollups` 并支持完整恢复（同步核验恢复后的 `ListeningDetailsCalculator` 明细结果一致），移除 `bridge?.hasFileEvidence != true` 的一刀切限制。
+  3. **放行无关曲目的播放期单曲增量合并**：调整 `StatsStore` 增量入口条件——保留其他未变更曲目的 `bridgedTrackIds`，当 `changedTracks` 不与任何 `bridgedTrackIds` 的目标曲目冲突（`changedTracks.none { it in bridgedTargetTrackIds }`）且均属于当前曲库时，正常走 `applyIncrementalUpdate` 单曲增量路径；仅当正在播放的曲目本身就是某条异库／旧记录的指纹桥接目标时，才将该曲目的桥接事件一并重算或安全回退全量合并。
+- **验证**：在 `FingerprintBridgeRegressionTest.kt` / `Phase1StorageRegressionTest.kt` 增加回归断言：存在指纹桥接歌曲时，① 重启后首屏预读直接命中持久化 `StatisticsRollups` 且保留桥接封面／排行／时段明细归属；② 播放另一首普通本机歌曲时命中 `StatsStore.incrementalMerge`，且结果与冷全量合并完全一致。
+
+### 5.2 补齐 Gradle JUnit 测试入口挂接与工作区文档同步
+- **现状问题**：
+  - `build.gradle.kts` 已将 `UndoImportRegressionTest.kt` 和 `FingerprintBridgeRegressionTest.kt` 纳入 `test` 编译源集，但 `tests/junit/PluginRegressionTest.java` 仅调用了 3 个测试类，漏掉了这两个回归入口；
+  - 工作区中已同步更新的 `docs/AI_MAINTENANCE.md` 尚未纳入 Git 提交。
+- **执行方案**：
+  - 在 `tests/junit/PluginRegressionTest.java` 中补齐 `UndoImportRegressionTestKt.main(...)` 与 `FingerprintBridgeRegressionTestKt.main(...)` 的 `@Test` 方法，确保 `./gradlew test` 实际执行全部 5 组回归；
+  - 将 `docs/AI_MAINTENANCE.md` 与更新后的 `docs/ARCHITECTURE_ROADMAP.md` 随 Stage 5 提交一并保存。

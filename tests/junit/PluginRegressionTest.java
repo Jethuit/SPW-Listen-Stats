@@ -6,12 +6,22 @@ import org.junit.jupiter.api.io.TempDir;
 final class PluginRegressionTest {
     @Test
     void phaseOneStorage(@TempDir Path scratch) {
-        Phase1StorageRegressionTestKt.main(new String[] {scratch.toString()});
+        Phase1StorageRegressionTestKt.runPhaseOneStorage(scratch, false);
     }
 
     @Test
-    void audioFingerprintStorageAndBridge(@TempDir Path scratch) {
-        AudioFingerprintTestKt.main(new String[] {scratch.toString()});
+    void audioFingerprintStorage(@TempDir Path scratch) {
+        AudioFingerprintTestKt.checkAudioFingerprint(scratch);
+    }
+
+    @Test
+    void bridgeStartupAndIncrementalMerge(@TempDir Path scratch) {
+        FingerprintBridgeRegressionTestKt.main(new String[] {scratch.toString()});
+    }
+
+    @Test
+    void configurationUndo(@TempDir Path scratch) {
+        UndoImportRegressionTestKt.main(new String[] {scratch.toString()});
     }
 
     @Test

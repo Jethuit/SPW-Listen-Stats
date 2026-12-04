@@ -12,7 +12,7 @@ internal class TrackIdentityBridge(
     private data class Resolution(val track: TrackMeta?)
 
     private val resolutions = HashMap<Evidence, Resolution>()
-    val hasFileEvidence: Boolean get() = resolutions.isNotEmpty()
+    val fileEvidence = TrackFingerprintIndex.FileEvidence()
 
     fun isVisible(track: TrackMeta): Boolean = trackVisible(track)
 
@@ -21,11 +21,11 @@ internal class TrackIdentityBridge(
         if (recordedFingerprint == null && track.path.isBlank()) return null
         val evidence = Evidence(track.path, track.durationMs, recordedFingerprint)
         return resolutions.getOrPut(evidence) {
-            val hash = recordedFingerprint ?: index.fingerprintByRetainedPath(track)
+            val hash = recordedFingerprint ?: index.fingerprintByRetainedPath(track, fileEvidence)
             val match = hash?.let { index.candidates(it).singleOrNull() }?.takeIf { candidate ->
                 val duration = candidate.durationMs
                 (track.durationMs <= 0 || duration <= 0 || abs(track.durationMs - duration) <= 2_000L) &&
-                    trackVisible(candidate) && index.fingerprint(candidate) == hash
+                    trackVisible(candidate) && index.fingerprint(candidate, fileEvidence) == hash
             }
             Resolution(match)
         }.track

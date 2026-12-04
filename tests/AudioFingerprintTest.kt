@@ -19,6 +19,11 @@ import kotlin.random.Random
 // Synthetic containers only: no real audio library, history or host files are read.
 fun main(args: Array<String>) {
     val work = Path.of(args.firstOrNull() ?: "build/tests-fingerprint/work").toAbsolutePath()
+    checkAudioFingerprint(work)
+    checkFingerprintBridge(work.resolve("bridge"))
+}
+
+fun checkAudioFingerprint(work: Path) {
     Files.createDirectories(work)
     var passed = 0
     fun test(name: String, body: () -> Unit) { body(); passed++; println("PASS $name") }
@@ -161,7 +166,6 @@ fun main(args: Array<String>) {
         check(AudioFingerprint.compute(write("broken", "mp3", badId3)) == null)
     }
     println("$passed audio fingerprint cases passed")
-    checkFingerprintBridge(work.resolve("bridge"))
 }
 
 private fun concat(vararg parts: ByteArray): ByteArray =

@@ -49,16 +49,17 @@ internal class PluginSession private constructor(private val context: PluginCont
     val scope = CoroutineScope(job + Dispatchers.Default)
     private val storageLock = ReentrantLock()
     private val uiStartup = CompletableDeferred<Unit>(job)
+    val fingerprints = TrackFingerprintIndex(scope, storageLock)
 
     val snapshotPreload = StatsSnapshotPreload(
-        StatsSnapshotSession(::readStatistics, job), scope, preloadAfter = uiStartup
+        StatsSnapshotSession(::readStatistics, job), scope, preloadAfter = uiStartup,
+        prepareFirstRead = { fingerprints.prepareCached(StatsStore::hostPath, StatsStore::hasLibraryAccess) }
     )
     val entryPlacement = EntryPlacementSession(scope)
     val statsViewModel = StatsViewModel(scope)
     val updates = UpdatesSession(scope)
     val covers = CoverCache(scope)
     val playback = PlaybackTrackerSession()
-    val fingerprints = TrackFingerprintIndex(scope, storageLock)
     private var integration: HostUiIntegration? = null
 
     private fun readStatistics() = storageLock.withLock {

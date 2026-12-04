@@ -117,7 +117,7 @@ flowchart TD
 - 跟踪每个 `mutationRevision` 修改的 `trackId` 集合（`changedTracksSince`），供 `StatsStore` 在播放期间执行单曲级增量合并；
 - 在统计刷新时将实时会话与宿主历史关联（全量 `merge` 与单曲 `matchAndBuildTrackLiveEvents` 保持相同规则），并在备份导入前过滤本机已否定的关联。
 
-`AudioFingerprint.kt` 对音频有效载荷采样（跳过 MP3 ID3v1/v2/APEv2、FLAC 元数据块和 MP4 非 `mdat` 区）。首轮统计预读完成后，`TrackFingerprintIndex` 在会话后台逐个读取文件，并在 SQLite v3 缓存结果。`TrackIdentityBridge` 根据完整曲库快照、唯一指纹和时长校验为展示层找回曲目。旧曲库 ID、原始事件和精确片段继续用于导出，v3 事件可携带可选的 `afp` 字段。
+`AudioFingerprint.kt` 对音频有效载荷采样（跳过 MP3 ID3v1/v2/APEv2、FLAC 元数据块和 MP4 非 `mdat` 区）。`TrackFingerprintIndex` 在首轮统计前校验曲库及 SQLite 中已有指纹的文件戳，首轮之后才在后台采样缓存未命中的音频。`TrackIdentityBridge` 根据完整曲库快照、唯一指纹和时长校验为展示层找回曲目。待采样文件仍可能影响唯一性时，显示原有身份。旧曲库 ID、原始事件和精确片段继续用于导出，v3 事件可携带可选的 `afp` 字段。
 
 ### `HostDatabase`
 
@@ -189,9 +189,9 @@ flowchart TD
 `StatsStore.load()` 读取宿主数据后合并实时会话与已导入批次：
 
 - **完全命中复用**：当宿主 `StatsData` 对象身份、备份版本、`LiveStore.revision()`、时区和源文件可见性均未变化时，直接返回缓存的 `StatsData`（保持 `loadedAt` 稳定，排行索引无需重建）。
-- **跨重启复用**：SQLite v2 缓存规范曲目累计、日／小时汇总及压缩的规范事件。命中需匹配宿主摘要、本地持久化修订、来源 ID、时区规则、统计起点和已检查路径的可见性。明细及导出按需解压同一快照的事件。
+- **跨重启复用**：SQLite 缓存规范曲目累计、日／小时汇总、压缩的规范事件和事件到当前曲目的认亲映射。命中时校验宿主摘要、本地持久化修订、来源 ID、时区规则、统计起点、可见性和认亲所用文件戳。明细及导出按需解压同一快照的事件。
 - **播放期单曲增量合并（`applyIncrementalUpdate`）**：当仅少量实时曲目发生变化（`changedTracksSince` 返回不超过 8 首且无跨曲导入别名）时，通过惰性构建的 `TrackIndex` 仅重新匹配与聚合变更曲目，并对受影响自然日／小时做差值更新，结果与冷全量合并保持一致。
-- **全量回退**：宿主历史、备份、统计起点变化，或涉及跨曲别名及跨库重绑时，自动执行完整合并。
+- **全量回退**：宿主历史、备份、统计起点变化，或涉及跨曲别名及正在更新的曲目本身是认亲目标时，执行完整合并。其他曲目的单曲增量更新保留认亲映射。
 
 `StatsSnapshotSession` 负责：
 

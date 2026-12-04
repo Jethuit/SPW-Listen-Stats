@@ -129,7 +129,8 @@ internal class StatsSnapshotPreload(
     val session: StatsSnapshotSession,
     private val scope: CoroutineScope,
     initialize: () -> Unit = Prefs::initialize,
-    preloadAfter: Deferred<Unit>? = null
+    preloadAfter: Deferred<Unit>? = null,
+    prepareFirstRead: suspend () -> Unit = {}
 ) {
     private val preload = scope.async(Dispatchers.IO, start = CoroutineStart.LAZY) {
         UiPerformanceProbe.mark("preload_start")
@@ -143,6 +144,7 @@ internal class StatsSnapshotPreload(
         ensureActive()
         val readStarted = System.nanoTime()
         UiPerformanceProbe.mark("preload_read_start")
+        prepareFirstRead()
         val prepared = session.load(reuse = true, prepareFont = true)
         ensureActive()
         PluginLog.info("Statistics preload: preferences_ms=${(initialized - initializeStarted) / 1_000_000}; " +

@@ -20,7 +20,7 @@ py -3.12 tools/prepare_toolchain.py --spw-dir "<SPW 安装目录>"
 
 `hostArchiveContracts` 使用现有开发包，在每个宿主的隔离 PF4J 类加载器中检查结构发现、反射签名、可选能力及概览与排行首帧。可用 `-PspmodPackage` 指定其他包。单独执行 `py -3.12 tests/check-packaged-page.py <包> --matrix --host <版本> <归档>` 可添加本机归档。
 
-`0.5.5-dev.23` 的归档检查结果如下。安装包 SHA-256 为 `b80ae4e19263f5917bfae19601c7734cb339ec44779b4b0d360f731a5d2a7163`。
+`0.5.5-dev.24` 的归档检查结果如下。安装包 SHA-256 为 `5c9418da5674134960f365863df87d586b41d62543c3af3d0c367add169e7a9d`。
 
 | 宿主 | 来源 | 页面签名、首帧和滚轮 | 播放及队列通知反射准备 | 毛玻璃 |
 | --- | --- | --- | --- | --- |

@@ -1,11 +1,15 @@
 package com.jethuit.spw.listenstats.data
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
@@ -30,7 +34,7 @@ internal object StatisticsRollups {
     ) {
         // Bump the format when canonical statistics or the event layout changes.
         val identity: String
-            get() = listOf("2", hostDigest, epoch, sourceId, zone, statisticsStart.toString(),
+            get() = listOf("3", hostDigest, epoch, sourceId, zone, statisticsStart.toString(),
                 fingerprintToken.orEmpty()).joinToString("|")
     }
 
@@ -41,7 +45,9 @@ internal object StatisticsRollups {
         val trackDurations: Map<String, Long>,
         val hours: Map<LocalDate, LongArray>,
         val eventCount: Int,
-        val encodedEvents: ByteArray
+        val encodedEvents: ByteArray,
+        val bridgedTrackIds: Map<String, String>,
+        val fingerprintFiles: Map<String, TrackFingerprintIndex.FileStamp?>
     ) {
         fun restore(base: StatsData, paths: TrackVisibility.Snapshot): StatsData {
             val hidden = base.tracks.values.filterNot(paths::isVisible).mapTo(HashSet()) { it.id }
@@ -57,8 +63,10 @@ internal object StatisticsRollups {
                 hourlyMillis = hours,
                 playCounts = playCounts,
                 events = StoredEvents(eventCount, encodedEvents),
-                missingHostTrackIds = base.listens.asSequence().map { it.trackId }.filter { it !in base.tracks }.toSet(),
-                trackDurations = trackDurations
+                missingHostTrackIds = base.listens.asSequence().map { it.trackId }.filter { it !in base.tracks }.toSet() -
+                    bridgedTrackIds.values.toSet(),
+                trackDurations = trackDurations,
+                bridgedTrackIds = bridgedTrackIds
             )
         }
     }
@@ -95,12 +103,16 @@ internal object StatisticsRollups {
         )
     }
 
-    fun capture(data: StatsData, visibility: TrackVisibility.Snapshot): Snapshot =
+    fun capture(
+        data: StatsData,
+        visibility: TrackVisibility.Snapshot,
+        fingerprintFiles: Map<String, TrackFingerprintIndex.FileStamp?> = emptyMap()
+    ): Snapshot =
         Snapshot(visibility.checkedPaths(), data.tracks, data.playCounts, data.trackDurations,
-            data.hourlyMillis, data.events.size, encodeEvents(data.events))
+            data.hourlyMillis, data.events.size, encodeEvents(data.events), data.bridgedTrackIds, fingerprintFiles)
 
     fun read(connection: Connection, key: Key): Snapshot? {
-        val (visibility, eventCount, encodedEvents) = connection.prepareStatement(
+        val (inputs, eventCount, encodedEvents) = connection.prepareStatement(
             "SELECT visibility_json, event_count, events_gzip, events_digest FROM statistics_rollup_snapshot WHERE input_key = ?"
         ).use { statement ->
             statement.setString(1, key.identity)
@@ -108,10 +120,7 @@ internal object StatisticsRollups {
                 if (!rows.next()) return null
                 val bytes = rows.getBytes(3)
                 if (!MessageDigest.isEqual(digest(bytes), rows.getBytes(4))) return null
-                val paths = Json.parseToJsonElement(rows.getString(1)).jsonObject.mapValues {
-                    it.value.jsonPrimitive.boolean
-                }
-                Triple(paths, rows.getInt(2), bytes)
+                Triple(Json.parseToJsonElement(rows.getString(1)).jsonObject, rows.getInt(2), bytes)
             }
         }
         val tracks = linkedMapOf<String, TrackMeta>()
@@ -144,7 +153,15 @@ internal object StatisticsRollups {
                 }
             }
         }
-        return Snapshot(visibility, tracks, counts, durations, hours, eventCount, encodedEvents)
+        val visibility = inputs.getValue("visibility").jsonObject.mapValues { it.value.jsonPrimitive.boolean }
+        val bridge = inputs.getValue("bridgedTrackIds").jsonObject.mapValues { it.value.jsonPrimitive.content }
+        val fingerprintFiles = inputs.getValue("fingerprintFiles").jsonObject.mapValues { (_, value) ->
+            if (value == JsonNull) null else {
+                val (mtime, size, identity) = value.jsonArray
+                TrackFingerprintIndex.FileStamp(mtime.jsonPrimitive.long, size.jsonPrimitive.long, identity.jsonPrimitive.content)
+            }
+        }
+        return Snapshot(visibility, tracks, counts, durations, hours, eventCount, encodedEvents, bridge, fingerprintFiles)
     }
 
     fun write(connection: Connection, key: Key, snapshot: Snapshot) {
@@ -181,8 +198,20 @@ internal object StatisticsRollups {
         }
         connection.prepareStatement("INSERT OR REPLACE INTO statistics_rollup_snapshot VALUES (1, ?, ?, ?, ?, ?)").use { statement ->
             statement.setString(1, key.identity)
+            // Keep the v3 database schema. The rollup key distinguishes the older visibility-only JSON.
             statement.setString(2, buildJsonObject {
-                snapshot.visibility.forEach { (path, visible) -> put(path, JsonPrimitive(visible)) }
+                put("visibility", buildJsonObject {
+                    snapshot.visibility.forEach { (path, visible) -> put(path, JsonPrimitive(visible)) }
+                })
+                put("bridgedTrackIds", buildJsonObject {
+                    snapshot.bridgedTrackIds.forEach { (event, track) -> put(event, JsonPrimitive(track)) }
+                })
+                put("fingerprintFiles", buildJsonObject {
+                    snapshot.fingerprintFiles.forEach { (path, stamp) ->
+                        put(path, if (stamp == null) JsonNull else JsonArray(listOf(JsonPrimitive(stamp.mtimeMs),
+                            JsonPrimitive(stamp.size), JsonPrimitive(stamp.identity))))
+                    }
+                })
             }.toString())
             statement.setInt(3, snapshot.eventCount)
             statement.setBytes(4, snapshot.encodedEvents)

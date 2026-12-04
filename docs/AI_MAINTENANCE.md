@@ -11,8 +11,9 @@
 1. 根目录 `AGENTS.md`：协作、版本、文件和验证限制。
 2. `docs/REQUIREMENTS.md`：当前已经确认的产品行为和统计口径。
 3. `plugin/README.md`：构建、宿主兼容性和运行限制。
-4. 与改动直接相关的 Kotlin 源码和测试。
-5. 需要追溯历史时再读取 `docs/releases/` 和 Git 历史。
+4. `docs/AI_ARCHITECTURE.md` 与 `docs/ARCHITECTURE_ROADMAP.md`：当前代码级数据流、分阶段路线图和验证结果。
+5. 与改动直接相关的 Kotlin 源码和测试。
+6. 需要追溯历史时再读取 `docs/releases/` 和 Git 历史。
 
 `README.md` 由用户维护。除非用户明确要求，不要修改它。
 
@@ -55,33 +56,34 @@ SPW-Listen-Stats 是 Salt Player for Windows 的 Kotlin / Compose 模组，统�
 ```text
 播放回调
   -> PlaybackTracker / PlaybackAccumulator
-  -> LiveStore（实时会话和精确片段）
+  -> LiveStore -> LocalStatsDb（listen-stats.db SQLite WAL 脏行持久化，兼容旧 live-sessions.json 自动迁移）
 
 宿主 Listen / Track 数据库
   -> HostDatabase（只读连接、data_version、rowid 增量读取）
 
-imported.json
-  -> BackupService / BackupCodec
+备份文件（.spwstats.gz v3 流式压缩 / 兼容 v1、v2 及旧 imported.json 迁移）
+  -> BackupService / BackupCodec -> LocalStatsDb（import_batches 多步撤销）
 
 HostDatabase + LiveStore + BackupService
-  -> ListeningEvents.union / aggregate
+  -> StatsStore（冷启动预聚合复用 + 播放期单曲增量合并） / ListeningEvents.union / aggregate
   -> StatsData
   -> StatsSnapshotSession / StatsSnapshots
-  -> StatsWindow / OverviewPage / RankingPage / 图表
+  -> ListenStatsApp（StatisticsPage） / OverviewPage / RankingPage / 图表 / HostSaltGlass
 ```
 
 主要职责：
 
-- `MainPlugin.kt`：插件生命周期、权限、播放记录初始化、宿主 UI 接入和释放。
+- `MainPlugin.kt`：插件生命周期、权限、播放记录初始化、宿主 UI 接入释放及配置页动作入口（重置／恢复／撤销上次导入／诊断）。
 - `PlaybackTracker.kt`：把播放状态、位置和单调时钟转换为实际收听片段。
-- `LiveStore.kt`：保存实时会话，维护宿主记录关联、别名和拒绝关联。
+- `LocalStatsDb.kt` / `LiveStore.kt`：在自有 SQLite WAL 数据库 `listen-stats.db` 中保存实时会话与导入批次，维护宿主记录关联、别名和拒绝关联。
 - `HostDatabase.kt`：读取宿主 SQLite，处理文件身份、`data_version`、追加游标和一致性回退。
-- `BackupService.kt` / `BackupCodec.kt`：导入、导出、校验、备份合并和旧格式兼容。
+- `BackupService.kt` / `BackupCodec.kt`：导入、导出（`v3` 流式 `.spwstats.gz`）、校验、批次撤销和旧格式兼容。
+- `AudioFingerprint.kt` / `TrackFingerprintIndex.kt`：本机音频采样和曲库指纹。首次预读使用已核验的缓存，后台补采未命中音频。
 - `ListeningEvents.kt`：事件 Union、精确片段与近似宿主快照合并、日／小时聚合和有效播放次数。
-- `StatsStore.kt`：将宿主、实时和备份数据合并成统计快照。
+- `StatsStore.kt`：将宿主、实时和备份数据合并成统计快照（含播放期单曲增量更新）。
 - `StatsSnapshots.kt`：一次启用会话内的预读、最近成功快照和失败保留。
-- `HostBytecodeIndex.kt` / `HostUiDiscovery.kt` / `HostUiIntegration.kt`：宿主结构发现和 Hook 生命周期。
-- `StatsWindow.kt` / `RankingPage.kt` / `OverviewPage.kt`：统计页面和排行榜展示。
+- `HostBytecodeIndex.kt` / `HostUiDiscovery.kt` / `HostUiIntegration.kt` / `HostSaltGlass.kt`：宿主结构发现、Hook 生命周期与 1.20 毛玻璃桥接。
+- `StatisticsPage.kt` / `RankingPage.kt` / `OverviewPage.kt`：统计页面和排行榜展示。
 - `CoverStore.kt`：封面缓存、并发解码和失败冷却。
 
 ## 不能破坏的数据不变量

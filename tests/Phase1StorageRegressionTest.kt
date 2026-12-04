@@ -47,9 +47,11 @@ private fun exec(connection: java.sql.Connection, sql: String) {
     connection.createStatement().use { it.executeUpdate(sql) }
 }
 
-fun main(args: Array<String>) {
+fun main(args: Array<String>) = runPhaseOneStorage(Path.of(args.single()), includeConfigurationUndo = true)
+
+fun runPhaseOneStorage(work: Path, includeConfigurationUndo: Boolean) {
     Class.forName("org.sqlite.JDBC")
-    val root = Path.of(args.single()).resolve("phase1")
+    val root = work.resolve("phase1")
     Files.createDirectories(root)
 
     test("startup and playback recovery defer the complete live history read") {
@@ -230,8 +232,10 @@ fun main(args: Array<String>) {
         check(BackupService.undoRevision() == null)
     }
 
-    test("configuration undo handles repeated batches, conflicts, and cancellation") {
-        checkConfigurationUndo(root.resolve("configuration-undo"))
+    if (includeConfigurationUndo) {
+        test("configuration undo handles repeated batches, conflicts, and cancellation") {
+            checkConfigurationUndo(root.resolve("configuration-undo"))
+        }
     }
 
     test("schema v2 cold rollups retain exact data and invalidate on changed inputs") {
