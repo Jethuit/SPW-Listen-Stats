@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composer
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -26,9 +27,16 @@ import com.jethuit.spw.listenstats.ui.HostTargetCache
 import com.jethuit.spw.listenstats.ui.HostUiBridge
 import com.jethuit.spw.listenstats.ui.HostUiDiscovery
 import com.jethuit.spw.listenstats.ui.HostUiRuntime
+import com.jethuit.spw.listenstats.ui.HostSaltGlass
+import com.jethuit.spw.listenstats.ui.LocalStatsGlassSource
 import com.jethuit.spw.listenstats.ui.StatsHostState
 import com.jethuit.spw.listenstats.ui.StatsPageFrame
 import com.jethuit.spw.listenstats.ui.StatsPageLayers
+import com.jethuit.spw.listenstats.ui.StatsTooltip
+import com.jethuit.spw.listenstats.ui.TooltipData
+import com.jethuit.spw.listenstats.ui.hostGlass
+import com.jethuit.spw.listenstats.ui.hostGlassSource
+import com.jethuit.spw.listenstats.ui.rememberHostGlassSource
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.ScrollState
 import com.moriafly.salt.ui.rememberScrollState
@@ -46,6 +54,7 @@ fun main(args: Array<String>) = runBlocking {
     val bridge = checkArchiveContract(archive, version, Path.of(args[2]))
     HostUiRuntime.activate(bridge).use {
         checkFirstDraw()
+        if (hostGlassStyle(Composer::class.java.classLoader) != null) checkGlassTooltip()
         checkMouseWheel()
     }
     println("PASS SPW $version archive contract; read-only discovery and offscreen rendering exercised")
@@ -81,10 +90,9 @@ private fun checkArchiveContract(archive: Path, version: String, scratch: Path):
             "Playback/insert-next signatures changed: ${capabilities.songPlayback}"
         }
     }
-    val hasGlass = runCatching {
-        Class.forName("com.moriafly.salt.ui.popup.PopupMenuMaterial", false, hostLoader).getField("Glass")
-    }.isSuccess
-    check(capabilities.glass.startsWith(if (hasGlass) "glassHandles=available;" else "glassHandles=unavailable(")) {
+    val glassStyle = hostGlassStyle(hostLoader)
+    check(capabilities.glass.startsWith(if (glassStyle != null) "glassHandles=available;" else "glassHandles=unavailable(") &&
+        capabilities.glass.endsWith("glassStyle=${glassStyle ?: "unavailable"}")) {
         "Glass binding disagrees with the host material: ${capabilities.glass}"
     }
 
@@ -100,6 +108,40 @@ private fun checkArchiveContract(archive: Path, version: String, scratch: Path):
     println("PASS archive SHA-256=${identity.digest}; containing layer, navigation, transition, caption, sidebar and theme signatures")
     println("CAPABILITIES ${capabilities.songPlayback}; ${capabilities.queueNotification}; ${capabilities.glass}")
     return bridge
+}
+
+private fun hostGlassStyle(loader: ClassLoader): String? {
+    val style = runCatching { Class.forName("com.moriafly.salt.ui.popup.PopupMenuStyle", false, loader) }
+        .getOrNull() ?: return null
+    val effect = style.methods.singleOrNull { it.name == "getGlassEffect" }
+    if (effect?.returnType?.name == "com.moriafly.salt.ui.material.GlassEffect") return "GlassEffect.Regular"
+    val hasLegacyGlass = runCatching {
+        Class.forName("com.moriafly.salt.ui.popup.PopupMenuMaterial", false, loader).getField("Glass")
+    }.isSuccess
+    return "PopupMenuMaterial.Glass".takeIf { hasLegacyGlass }
+}
+
+private fun checkGlassTooltip() {
+    SwingUtilities.invokeAndWait {
+        check(HostSaltGlass.popupSharesHostCanvas)
+        val scene = ImageComposeScene(400, 300) {
+            val backdrop = checkNotNull(rememberHostGlassSource())
+            val source = Modifier.hostGlassSource(backdrop)
+            val material = Modifier.hostGlass(backdrop, 10.dp)
+            check(source != Modifier && material != Modifier) { "Glass binding did not create drawing modifiers" }
+            CompositionLocalProvider(LocalStatsGlassSource provides backdrop) {
+                Box(Modifier.fillMaxSize().then(source)) {
+                    StatsTooltip(TooltipData("Fixture", "听歌时长", "1分钟", 60f, 60f))
+                }
+            }
+        }
+        try {
+            repeat(3) { scene.render().close() }
+        } finally {
+            scene.close()
+        }
+    }
+    println("PASS host glass drawing modifiers and tooltip offscreen rendering")
 }
 
 private suspend fun checkFirstDraw() {

@@ -18,7 +18,7 @@ import java.lang.invoke.MethodType
 
 /**
  * Opaque handle to a host-side SaltUI `PopupBackdrop` instance (available on SPW 1.20+).
- * Null when running on hosts without SaltUI 3.1 `PopupMenuMaterial.Glass` (such as SPW 1.19),
+ * Null when running on hosts without a supported SaltUI glass material (such as SPW 1.19),
  * allowing callers to fall back cleanly to standard SaltUI / Material surfaces.
  */
 class HostGlassSource internal constructor(internal val raw: Any)
@@ -26,8 +26,7 @@ class HostGlassSource internal constructor(internal val raw: Any)
 val LocalStatsGlassSource = staticCompositionLocalOf<HostGlassSource?> { null }
 
 /**
- * Bridges to the host SPW 1.20's native `PopupMenuMaterial.Glass` rendering pipeline
- * (`PopupBackdrop` + `PopupMenuDefaults.style(PopupMenuMaterial.Glass)` + `menuMaterial`),
+ * Bridges to the host's native `PopupBackdrop`, style factory and `menuMaterial` pipeline,
  * keeping a single `.spmod` package compatible with SPW 1.19.
  *
  * All reflective lookups happen once at initialization and validate exact JVM signatures via
@@ -43,7 +42,8 @@ internal object HostSaltGlass {
         val newBackdrop: MethodHandle,
         val backdropSourceModifier: MethodHandle,
         val popupMenuDefaultsInstance: Any,
-        val glassMaterialEnum: Any,
+        val glassMaterial: Any,
+        val glassStyle: String,
         val popupMenuStyle: MethodHandle,
         val darkGlassLuminanceLimit: MethodHandle,
         val newSmoothShape: MethodHandle,
@@ -72,7 +72,7 @@ internal object HostSaltGlass {
                 "unavailable(${listOfNotNull(failure.javaClass.simpleName, reason).joinToString(" ")})"
             }
         )
-        return "glassHandles=$status; popupSharesHostCanvas=$popupSharesHostCanvas"
+        return "glassHandles=$status; popupSharesHostCanvas=$popupSharesHostCanvas; glassStyle=${handles?.glassStyle ?: "unavailable"}"
     }
 
     fun createBackdrop(windowInfo: WindowInfo): HostGlassSource? {
@@ -107,7 +107,7 @@ internal object HostSaltGlass {
         val h = handles ?: return null
         val style = h.popupMenuStyle.invoke(
             h.popupMenuDefaultsInstance,
-            h.glassMaterialEnum,
+            h.glassMaterial,
             0L,
             0L,
             0L,
@@ -140,7 +140,6 @@ internal object HostSaltGlass {
             val loader = checkNotNull(Modifier::class.java.classLoader) { "Compose classloader unavailable" }
             val lookup = MethodHandles.publicLookup()
             val backdropClass = Class.forName("com.moriafly.salt.ui.popup.PopupBackdrop", false, loader)
-            val materialEnumClass = Class.forName("com.moriafly.salt.ui.popup.PopupMenuMaterial", false, loader)
             val styleClass = Class.forName("com.moriafly.salt.ui.popup.PopupMenuStyle", false, loader)
             val defaultsClass = Class.forName("com.moriafly.salt.ui.popup.PopupMenuDefaults", false, loader)
             val surfaceKt = Class.forName("com.moriafly.salt.ui.popup.MenuSurfaceMaterialKt", false, loader)
@@ -157,22 +156,24 @@ internal object HostSaltGlass {
                 MethodType.methodType(Modifier::class.java)
             )
             val defaultsInstance = defaultsClass.getField("INSTANCE").get(null)
-            val glassEnum = materialEnumClass.getField("Glass").get(null)
-            val popupMenuStyle = lookup.findVirtual(
-                defaultsClass,
-                "style-zf8z9n0",
-                MethodType.methodType(
-                    styleClass,
-                    materialEnumClass,
-                    java.lang.Long.TYPE,
-                    java.lang.Long.TYPE,
-                    java.lang.Long.TYPE,
-                    java.lang.Long.TYPE,
-                    Composer::class.java,
-                    Integer.TYPE,
-                    Integer.TYPE
-                )
-            )
+            val styleParameters = listOf(java.lang.Long.TYPE, java.lang.Long.TYPE, java.lang.Long.TYPE,
+                java.lang.Long.TYPE, Composer::class.java, Integer.TYPE, Integer.TYPE)
+            val styleFactory = defaultsClass.methods.single {
+                it.name == "style-zf8z9n0" && it.returnType == styleClass &&
+                    !java.lang.reflect.Modifier.isStatic(it.modifiers) &&
+                    it.parameterTypes.drop(1) == styleParameters
+            }
+            val materialClass = styleFactory.parameterTypes.first()
+            val (glassMaterial, glassStyle) = when (materialClass.name) {
+                "com.moriafly.salt.ui.popup.PopupMenuMaterial" ->
+                    materialClass.getField("Glass").get(null) to "PopupMenuMaterial.Glass"
+                "com.moriafly.salt.ui.material.GlassEffect" -> {
+                    val regular = Class.forName("${materialClass.name}\$Regular", false, loader).asSubclass(materialClass)
+                    regular.getConstructor().newInstance() to "GlassEffect.Regular"
+                }
+                else -> error("Unsupported SaltUI popup material ${materialClass.name}")
+            }
+            val popupMenuStyle = lookup.unreflect(styleFactory)
             val darkGlassLuminanceLimit = lookup.findStatic(
                 surfaceKt,
                 "darkGlassLuminanceLimit-4WTKRHQ",
@@ -204,19 +205,20 @@ internal object HostSaltGlass {
                     Integer.TYPE
                 )
             )
-            PluginLog.info("host SaltUI PopupMenuMaterial.Glass bridge enabled")
+            PluginLog.info("host SaltUI glass bridge enabled: $glassStyle")
             Handles(
                 newBackdrop = newBackdrop,
                 backdropSourceModifier = backdropSourceModifier,
                 popupMenuDefaultsInstance = defaultsInstance,
-                glassMaterialEnum = glassEnum,
+                glassMaterial = glassMaterial,
+                glassStyle = glassStyle,
                 popupMenuStyle = popupMenuStyle,
                 darkGlassLuminanceLimit = darkGlassLuminanceLimit,
                 newSmoothShape = newSmoothShape,
                 menuMaterial = menuMaterial
             )
         }.onFailure { failure ->
-            PluginLog.info("host SaltUI PopupMenuMaterial.Glass unavailable, using fallback surfaces: ${failure.javaClass.simpleName}")
+            PluginLog.info("host SaltUI glass unavailable, using fallback surfaces: ${failure.javaClass.simpleName} ${failure.message}")
         }
     }
 }
