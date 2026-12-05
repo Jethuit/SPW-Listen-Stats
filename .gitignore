@@ -1,6 +1,8 @@
+/.codex/
 .references/
 .tools/
 .gradle/
+.kotlin/
 **/build/
 node_modules/
 .idea/
@@ -8,6 +10,8 @@ node_modules/
 *.spmod
 preview/ai_studio_code*.html
 preview/navigation-motion/
+/preview/salt-ui-dev.*/
+/tests/*.m4a
 __pycache__/
 *.pyc
 .DS_Store
