@@ -661,9 +661,9 @@ private fun FloatingGlassContainer(
     } else null
     if (glassSource != null && shape != null) {
         val colors = LocalStatsColors.current
-        val borderColor = if (isTooltip) colors.tooltipText.copy(alpha = 0.10f) else null
+        val borderColor = if (isTooltip) colors.tooltipText.copy(alpha = 0.06f) else null
         val shadow = if (isTooltip) {
-            Modifier.shadow(3.dp, shape, clip = false)
+            Modifier
         } else {
             HostSaltGlass.menuShadow(shape, colors.isDark, LocalGraphicsContext.current)
                 ?: Modifier.shadow(fallbackShadow, shape, clip = false)
