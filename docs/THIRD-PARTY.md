@@ -23,7 +23,7 @@
 ## Google Material Symbols
 
 - 项目：<https://github.com/google/material-design-icons>
-- 许可证：Apache License 2.0。正式模组将图标路径表示为 Kotlin 字符串供本地绘制，预览来源见 `preview/assets/icons/README.md`。
+- 许可证：Apache License 2.0。正式模组将图标路径表示为 Kotlin 字符串供本地绘制。
 
 ## 随包声明
 
