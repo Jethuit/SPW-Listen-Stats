@@ -559,7 +559,7 @@ internal fun SongRow(rank: RankingEntry, position: Int, metric: RankingMetric,
                             if (queueSong != null && !exiting) {
                                 // Keep a focusable button in its reserved column; hover/focus only changes opacity.
                                 Box(Modifier.alpha(if (hovered || (queueFocused && !pointerQueueFocus)) 1f else 0f)) {
-                                    HoverColor(Color.Transparent, colors.hover, "下一首播放") { background ->
+                                    HoverColor(Color.Transparent, colors.hover, "下一首播放", tooltipDelayMillis = 500) { background ->
                                         BasicButton(onClick = {
                                             if (attached && !currentExiting.value) {
                                                 queueSong(rank.key.name) { attached && !currentExiting.value }

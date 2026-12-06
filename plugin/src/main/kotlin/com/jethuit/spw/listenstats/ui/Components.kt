@@ -61,6 +61,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 data class SegmentOption(
@@ -206,16 +207,29 @@ fun HoverColor(
     normal: Color,
     hover: Color,
     tooltip: String? = null,
+    tooltipDelayMillis: Long = 0,
     content: @Composable (Color) -> Unit
 ) {
-    var hovered by remember { mutableStateOf(false) }
+    var hoverEntry by remember { mutableStateOf<Any?>(null) }
     Box(
         Modifier
-            .onPointerEvent(PointerEventType.Enter) { hovered = true }
-            .onPointerEvent(PointerEventType.Exit) { hovered = false }
+            .onPointerEvent(PointerEventType.Enter) { hoverEntry = Any() }
+            .onPointerEvent(PointerEventType.Exit) { hoverEntry = null }
     ) {
-        content(if (hovered) hover else normal)
-        if (hovered && tooltip != null) StatsTooltip(TooltipData(tooltip, "", "", 0f, 0f), controlTooltipPosition)
+        val entry = hoverEntry
+        content(if (entry != null) hover else normal)
+        if (entry != null && tooltip != null) {
+            var tooltipVisible by remember(entry, tooltip, tooltipDelayMillis) {
+                mutableStateOf(tooltipDelayMillis <= 0)
+            }
+            if (!tooltipVisible) {
+                LaunchedEffect(entry, tooltip, tooltipDelayMillis) {
+                    delay(tooltipDelayMillis)
+                    tooltipVisible = true
+                }
+            }
+            if (tooltipVisible) StatsTooltip(TooltipData(tooltip, "", "", 0f, 0f), controlTooltipPosition)
+        }
     }
 }
 
