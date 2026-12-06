@@ -41,11 +41,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalGraphicsContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.input.pointer.PointerEventType
@@ -617,7 +619,8 @@ fun StatsTooltip(data: TooltipData?, positionProvider: PopupPositionProvider? = 
             cornerRadius = 10.dp,
             fallbackColor = colors.tooltipBackground,
             fallbackBorder = null,
-            fallbackShadow = 8.dp
+            fallbackShadow = 8.dp,
+            isTooltip = true
         ) {
             Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
                 Text(
@@ -648,14 +651,26 @@ private fun FloatingGlassContainer(
     fallbackColor: Color,
     fallbackBorder: BorderStroke?,
     fallbackShadow: Dp,
+    isTooltip: Boolean = false,
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit
 ) {
     val glassSource = LocalStatsGlassSource.current
-    if (glassSource != null && HostSaltGlass.popupSharesHostCanvas) {
+    val shape = if (glassSource != null && HostSaltGlass.popupSharesHostCanvas) {
+        remember(cornerRadius) { HostSaltGlass.createShape(cornerRadius) }
+    } else null
+    if (glassSource != null && shape != null) {
+        val colors = LocalStatsColors.current
+        val borderColor = if (isTooltip) colors.tooltipText.copy(alpha = 0.10f) else null
+        val shadow = if (isTooltip) {
+            Modifier.shadow(3.dp, shape, clip = false)
+        } else {
+            HostSaltGlass.menuShadow(shape, colors.isDark, LocalGraphicsContext.current)
+                ?: Modifier.shadow(fallbackShadow, shape, clip = false)
+        }
         Box(modifier) {
             // The host's dark glass tone filter should affect only the backdrop.
-            Box(Modifier.matchParentSize().hostGlass(glassSource, cornerRadius))
+            Box(Modifier.matchParentSize().then(shadow).hostGlass(glassSource, shape, borderColor))
             content()
         }
     } else {

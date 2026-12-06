@@ -20,6 +20,7 @@ import com.jethuit.spw.listenstats.data.StatsData
 import com.jethuit.spw.listenstats.data.StatsSnapshotSession
 import com.jethuit.spw.listenstats.data.StatsSnapshots
 import com.jethuit.spw.listenstats.data.TrackMeta
+import com.jethuit.spw.listenstats.ui.DarkStatsColors
 import com.jethuit.spw.listenstats.ui.HostAppearance
 import com.jethuit.spw.listenstats.ui.HostBytecodeIndex
 import com.jethuit.spw.listenstats.ui.HostCapabilitySnapshot
@@ -28,6 +29,7 @@ import com.jethuit.spw.listenstats.ui.HostUiBridge
 import com.jethuit.spw.listenstats.ui.HostUiDiscovery
 import com.jethuit.spw.listenstats.ui.HostUiRuntime
 import com.jethuit.spw.listenstats.ui.HostSaltGlass
+import com.jethuit.spw.listenstats.ui.LocalStatsColors
 import com.jethuit.spw.listenstats.ui.LocalStatsGlassSource
 import com.jethuit.spw.listenstats.ui.StatsHostState
 import com.jethuit.spw.listenstats.ui.StatsPageFrame
@@ -126,10 +128,11 @@ private fun checkGlassTooltip() {
         check(HostSaltGlass.popupSharesHostCanvas)
         val scene = ImageComposeScene(400, 300) {
             val backdrop = checkNotNull(rememberHostGlassSource())
+            val shape = checkNotNull(HostSaltGlass.createShape(10.dp))
             val source = Modifier.hostGlassSource(backdrop)
-            val material = Modifier.hostGlass(backdrop, 10.dp)
+            val material = Modifier.hostGlass(backdrop, shape, borderColor = null)
             check(source != Modifier && material != Modifier) { "Glass binding did not create drawing modifiers" }
-            CompositionLocalProvider(LocalStatsGlassSource provides backdrop) {
+            CompositionLocalProvider(LocalStatsGlassSource provides backdrop, LocalStatsColors provides DarkStatsColors) {
                 Box(Modifier.fillMaxSize().then(source)) {
                     StatsTooltip(TooltipData("Fixture", "听歌时长", "1分钟", 60f, 60f))
                 }
