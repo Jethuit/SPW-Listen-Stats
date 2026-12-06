@@ -19,7 +19,7 @@ import androidx.compose.ui.semantics.semantics
 import com.xuncorp.spw.workshop.api.hook.ComposableHook
 import com.xuncorp.spw.workshop.api.hook.UiHookCall
 
-/** Append in the native MusicLibrary expansion slot, as used by Salt-Extend-Online. */
+/** Append after Settings, at the end of the native main navigation group. */
 object StatsSidebarEntry {
     fun register(addHook: (String, String, String, List<String>, ComposableHook) -> AutoCloseable,
                  replaceHook: (String, String, String, List<String>, ComposableHook) -> AutoCloseable,
@@ -47,17 +47,17 @@ object StatsSidebarEntry {
             site.target.parameters.dropLast(2), object : ComposableHook() {
                 @Composable
                 override fun Content(call: UiHookCall) {
-                    if (bridge.acceptingActions && showSidebar() && isMusicLibrary(call.getArgument(0))) StatsSidebarButton()
+                    if (bridge.acceptingActions && showSidebar() && isSettings(call.getArgument(0))) StatsSidebarButton()
                 }
             })
         } catch (failure: Throwable) { throw handles.registrationFailed(failure) }
         return handles
     }
 
-    fun isMusicLibrary(item: Any?): Boolean {
+    fun isSettings(item: Any?): Boolean {
         if (item == null) return false
         val getter = HostUiRuntime.current?.sidebar?.second ?: return false
-        return getter.invoke(item)?.javaClass?.name == "com.xuncorp.voxzen.ui.navigation.ScreenRoute\$MusicLibrary"
+        return getter.invoke(item)?.javaClass?.name == "com.xuncorp.voxzen.ui.navigation.ScreenRoute\$Settings"
     }
 }
 

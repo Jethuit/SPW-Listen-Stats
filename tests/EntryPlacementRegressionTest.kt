@@ -196,8 +196,10 @@ fun main() = runBlocking {
             val type = Class.forName("com.xuncorp.voxzen.ui.navigation.ScreenRoute\$$route")
             return routeType.constructors.single { it.parameterCount == 1 }.newInstance(type.getField("INSTANCE").get(null))
         }
-        check(StatsSidebarEntry.isMusicLibrary(item("MusicLibrary")))
-        check(!StatsSidebarEntry.isMusicLibrary(item("Settings")) && !StatsSidebarEntry.isMusicLibrary(null))
+        check(StatsSidebarEntry.isSettings(item("Settings")))
+        check(!StatsSidebarEntry.isSettings(item("MusicLibrary")))
+        check(!StatsSidebarEntry.isSettings(item("ImportPlaylist")))
+        check(!StatsSidebarEntry.isSettings(null))
         var hook: ComposableHook? = null
         var selectionHook: ComposableHook? = null
         var closed = 0
@@ -214,7 +216,7 @@ fun main() = runBlocking {
             AutoCloseable { closed++ }
         }).use { check(hook != null && selectionHook != null) }
         check(closed == 2)
-        println("PASS only MusicLibrary gets the appended entry; exact native hook signature and disposal are preserved")
+        println("PASS only Settings gets the appended entry; exact native hook signature and disposal are preserved")
         var rolledBack = 0
         val failure = runCatching { StatsSidebarEntry.register(
             addHook = { _, _, _, _, _ -> error("simulated entry failure") },

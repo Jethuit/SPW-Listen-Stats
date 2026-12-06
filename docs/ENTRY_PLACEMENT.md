@@ -3,7 +3,7 @@
 配置页增加“在左侧栏显示统计入口”，配置键为 `sidebarEntry`，默认关闭。
 
 - 关闭：顶部显示原来的统计图标。
-- 开启：在音乐库后的扩展入口区域、设置之前显示“统计”，隐藏顶部图标。
+- 开启：在左侧主导航的“设置”后、歌单操作组前显示“统计”，隐藏顶部图标。
 - 约 750 毫秒在后台读取保存后的设置，通过当前启用会话更新 Compose 状态，无需重启。读取失败保持最近成功的位置；停用取消读取并使旧回调失效。
 - 两处入口共用 `StatsNavigationHooks.openStats`，保留已有快照准备、离开保护及退出动画。
 - 左侧栏接入不可用时保留顶部入口；顶部接入不可用时可使用左侧栏入口。配置页的“打开听歌统计”继续保留。
@@ -12,7 +12,7 @@
 
 参考 [Salt-Extend-Online 的原生侧栏接入说明](https://github.com/YGHFv/Salt-Extend-Online/blob/82bd30e9efd77ab8746a82da26386970018f6813/docs/NATIVE_UI_PROGRESS.md)，参考提交为 `82bd30e9efd77ab8746a82da26386970018f6813`：在原生 SidebarRouteItem 的唯一 lazy-item 调用后使用 Workshop `afterComposable` 追加内容，仅对 MusicLibrary 项绘制扩展入口。
 
-本项目根据本机宿主字节码独立定位 route 行、公开访问器、调用者、route getter 和 SidebarItemLayout；不固定混淆名称。沿用原生行布局及其 SidebarItemStyle，图标使用本插件现有统计 SVG。保留宿主原来的行与其他扩展入口，Hook 优先级为 25。页面仍采用本项目原有统计页接入，不移植参考项目的页面路由或在线功能。
+本项目根据宿主字节码定位路由行、公开访问器、调用者、路由读取方法和 SidebarItemLayout，沿用原生行布局及其 SidebarItemStyle。统计入口只在 Settings 路由后追加，沿用现有统计 SVG。Hook 优先级为 25。
 
 入口描述加入当前宿主目标缓存，当前格式版本为 3，继续按宿主路径、摘要及插件版本校验；缺失或歧义作为可选入口失败，不阻止核心统计页面接入。两种位置通过可观察状态切换，不反复安装和卸载 Hook；停用时正常释放所有句柄。
 
