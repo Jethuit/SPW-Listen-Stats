@@ -8,6 +8,10 @@ import androidx.compose.runtime.currentComposer
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.GraphicsContext
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.shadow.ShadowContext
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.WindowInfo
 import androidx.compose.ui.unit.Dp
@@ -33,8 +37,9 @@ val LocalStatsGlassSource = staticCompositionLocalOf<HostGlassSource?> { null }
  * `MethodHandles`; if a future host changes or removes these classes, it falls back safely.
  */
 internal object HostSaltGlass {
-    // PopupMenuDefaults.style defaults: keep material (bit 0 = 0), default all 4 colors (bits 1..4).
-    private const val StyleDefaultColorsMask = 2 or 4 or 8 or 16
+    // PopupMenuDefaults.style defaults: keep material, default container, tint and backdrop colors.
+    private const val StyleDefaultColorsMask = 2 or 4 or 16
+    private const val StyleDefaultBorderMask = 8
     // SmoothRoundedRectangleShape defaults: keep radius (bit 0 = 0), default smoothing & topOnly.
     private const val ShapeDefaultOptionsMask = 2 or 4
 
@@ -47,7 +52,8 @@ internal object HostSaltGlass {
         val popupMenuStyle: MethodHandle,
         val darkGlassLuminanceLimit: MethodHandle,
         val newSmoothShape: MethodHandle,
-        val menuMaterial: MethodHandle
+        val menuMaterial: MethodHandle,
+        val menuShadow: MethodHandle?
     )
 
     private val resolution: Result<Handles> by lazy { resolve() }
@@ -89,32 +95,42 @@ internal object HostSaltGlass {
         }.getOrDefault(modifier)
     }
 
-    fun createShape(cornerRadius: Dp): Any? {
+    fun createShape(cornerRadius: Dp): Shape? {
         val h = handles ?: return null
         return runCatching {
-            h.newSmoothShape.invoke(cornerRadius.value, 0f, false, ShapeDefaultOptionsMask, null)
+            h.newSmoothShape.invoke(cornerRadius.value, 0f, false, ShapeDefaultOptionsMask, null) as Shape
+        }.getOrNull()
+    }
+
+    fun menuShadow(shape: Shape, isDark: Boolean, graphicsContext: GraphicsContext): Modifier? {
+        val shadow = handles?.menuShadow ?: return null
+        return runCatching {
+            shadow.invoke(Modifier, shape, isDark, false, graphicsContext.shadowContext) as Modifier
         }.getOrNull()
     }
 
     fun applyMenuGlass(
         modifier: Modifier,
         source: HostGlassSource,
-        shape: Any,
+        shape: Shape,
+        borderColor: Color?,
         isDark: Boolean,
         textColorValue: Long,
         composer: Composer
     ): Modifier? {
         val h = handles ?: return null
+        val defaultMask = if (borderColor == null) StyleDefaultColorsMask or StyleDefaultBorderMask
+            else StyleDefaultColorsMask
         val style = h.popupMenuStyle.invoke(
             h.popupMenuDefaultsInstance,
             h.glassMaterial,
             0L,
             0L,
-            0L,
+            borderColor?.value?.toLong() ?: 0L,
             0L,
             composer,
             6,
-            StyleDefaultColorsMask
+            defaultMask
         )
         val luminanceLimit = if (isDark) {
             h.darkGlassLuminanceLimit.invoke(style, textColorValue) as Float?
@@ -205,6 +221,16 @@ internal object HostSaltGlass {
                     Integer.TYPE
                 )
             )
+            val menuShadow = runCatching {
+                lookup.findStatic(
+                    surfaceKt,
+                    "menuShadow",
+                    MethodType.methodType(
+                        Modifier::class.java, Modifier::class.java, Shape::class.java,
+                        java.lang.Boolean.TYPE, java.lang.Boolean.TYPE, ShadowContext::class.java
+                    )
+                )
+            }.getOrNull()
             PluginLog.info("host SaltUI glass bridge enabled: $glassStyle")
             Handles(
                 newBackdrop = newBackdrop,
@@ -215,7 +241,8 @@ internal object HostSaltGlass {
                 popupMenuStyle = popupMenuStyle,
                 darkGlassLuminanceLimit = darkGlassLuminanceLimit,
                 newSmoothShape = newSmoothShape,
-                menuMaterial = menuMaterial
+                menuMaterial = menuMaterial,
+                menuShadow = menuShadow
             )
         }.onFailure { failure ->
             PluginLog.info("host SaltUI glass unavailable, using fallback surfaces: ${failure.javaClass.simpleName} ${failure.message}")
@@ -235,15 +262,16 @@ internal fun Modifier.hostGlassSource(source: HostGlassSource?): Modifier =
 @Composable
 internal fun Modifier.hostGlass(
     source: HostGlassSource,
-    cornerRadius: Dp
+    shape: Shape,
+    borderColor: Color?
 ): Modifier {
     val colors = LocalStatsColors.current
-    val shape = remember(cornerRadius) { HostSaltGlass.createShape(cornerRadius) } ?: return this
     val composer = currentComposer
     return HostSaltGlass.applyMenuGlass(
         modifier = this,
         source = source,
         shape = shape,
+        borderColor = borderColor,
         isDark = colors.isDark,
         textColorValue = colors.text.value.toLong(),
         composer = composer
