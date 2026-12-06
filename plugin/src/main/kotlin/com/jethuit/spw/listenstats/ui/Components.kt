@@ -653,7 +653,9 @@ private fun FloatingGlassContainer(
 ) {
     val glassSource = LocalStatsGlassSource.current
     if (glassSource != null && HostSaltGlass.popupSharesHostCanvas) {
-        Box(modifier.hostGlass(glassSource, cornerRadius)) {
+        Box(modifier) {
+            // The host's dark glass tone filter should affect only the backdrop.
+            Box(Modifier.matchParentSize().hostGlass(glassSource, cornerRadius))
             content()
         }
     } else {
