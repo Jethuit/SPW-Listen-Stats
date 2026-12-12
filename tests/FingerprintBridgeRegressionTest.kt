@@ -23,7 +23,12 @@ import com.jethuit.spw.listenstats.data.StatsStore
 import com.jethuit.spw.listenstats.data.TrackFingerprintIndex
 import com.jethuit.spw.listenstats.data.TrackMeta
 import com.xuncorp.spw.workshop.api.WorkshopApi
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import java.lang.reflect.Proxy
 import java.nio.file.Files
 import java.nio.file.Path
@@ -192,6 +197,46 @@ fun checkFingerprintBridge(root: Path) = runBlocking {
         val ambiguous = StatsStore.load(checkNotNull(scanner.scan(database)))
         check(ambiguous.playCount("current-id") == 1 && "duplicate-id" !in ambiguous.tracks)
         check("$library:old" in ambiguous.tracks && ambiguous.events.single { it.id == near.id } == near)
+
+        val scanJob = Job()
+        val intervals = Channel<Long>()
+        val resumeScan = Channel<Unit>()
+        val background = TrackFingerprintIndex(CoroutineScope(scanJob), waitForNextScan = { interval ->
+            intervals.send(interval)
+            resumeScan.receive()
+        })
+        var permitted = true
+        suspend fun expectNext(seconds: Long) {
+            resumeScan.send(Unit)
+            check(intervals.receive() == seconds * 1000)
+        }
+        try {
+            withTimeout(15_000) {
+                background.prepareCached({ database }, { permitted })
+                background.start({ database }, { permitted })
+                check(intervals.receive() == 30_000L)
+                for (seconds in listOf(30L, 60L, 120L, 240L, 300L, 300L)) expectNext(seconds)
+                val stable = checkNotNull(background.current)
+                Files.write(ordinary, byteArrayOf(4, 3, 2, 1))
+                expectNext(30)
+                check(background.current?.token != stable.token && background.current != null)
+                expectNext(30)
+                expectNext(60)
+                insertTrack("added-id", different)
+                expectNext(30)
+                check("added-id" in checkNotNull(background.current).catalogIds)
+                expectNext(30)
+                expectNext(60)
+                permitted = false
+                expectNext(30)
+                check(background.current == null)
+                permitted = true
+                expectNext(30)
+                check(background.current != null)
+            }
+        } finally { scanJob.cancelAndJoin() }
+        check(background.current == null)
+        println("PASS full scans back off to five minutes and reset after audio, catalog or permission changes")
     } finally {
         LiveStore.close()
         HostDatabase.close()

@@ -2,9 +2,7 @@ package com.jethuit.spw.listenstats.ui
 
 import com.jethuit.spw.listenstats.PluginState
 import com.jethuit.spw.listenstats.PluginLog
-import com.jethuit.spw.listenstats.data.DataFiles
 import java.awt.EventQueue
-import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
@@ -19,7 +17,7 @@ class HostUiIntegration(
     private val failed: (Throwable) -> Unit,
     private val report: (String) -> Unit,
     private val discover: ((Path, ClassLoader) -> HostUiBridge)? = null,
-    private val cache: HostTargetCache? = HostTargetCache(DataFiles.directory().resolve("host-targets-v1.json"), PluginState.pluginVersion),
+    private val cache: HostTargetCache? = HostTargetCache(null, PluginState.pluginVersion),
     private val checkInstallAllowed: () -> Unit = {},
     private val ready: (HostUiBridge) -> Unit = {},
     private val releaseFailed: (Throwable) -> Unit = {
@@ -165,15 +163,15 @@ class HostUiIntegration(
 
     private fun save(path: Path, identity: HostTargetCache.Identity, targets: HostUiTargets) {
         val store = cache ?: return
-        var temporary: Path? = null
         try {
             if (!current() || store.identity(path) != identity) return
             val prepared = store.prepare(identity, targets)
-            temporary = prepared
             synchronized(sessionLock) { if (current()) { store.publish(prepared); emit("cache saved") } }
         } catch (error: Throwable) {
             if (current()) emit("cache write skipped: ${error.message}")
-        } finally { try { temporary?.let { Files.deleteIfExists(it) } } finally { worker.shutdown() } }
+        } finally {
+            worker.shutdown()
+        }
     }
 
     private fun finishFailure(error: Throwable) {

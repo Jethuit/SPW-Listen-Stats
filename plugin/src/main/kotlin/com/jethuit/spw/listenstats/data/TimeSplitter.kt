@@ -15,6 +15,16 @@ object TimeSplitter {
         daily: MutableMap<LocalDate, Long>,
         hourly: MutableMap<LocalDate, LongArray>
     ) {
+        forEachHour(startTimeMs, durationMs, zone) { date, hour, millis ->
+            daily[date] = (daily[date] ?: 0L) + millis
+            hourly.getOrPut(date) { LongArray(24) }[hour] += millis
+        }
+    }
+
+    internal fun forEachHour(
+        startTimeMs: Long, durationMs: Long, zone: ZoneId,
+        accept: (LocalDate, Int, Long) -> Unit
+    ) {
         if (durationMs <= 0) return
         var cursor = Instant.ofEpochMilli(startTimeMs)
         val end = cursor.plusMillis(durationMs)
@@ -29,12 +39,7 @@ object TimeSplitter {
             check(boundary.isAfter(cursor)) { "hour boundary must advance on the instant timeline" }
             val segmentEnd = minOf(end, boundary)
             val millis = Duration.between(cursor, segmentEnd).toMillis()
-            if (millis > 0) {
-                val date = local.toLocalDate()
-                daily[date] = (daily[date] ?: 0L) + millis
-                val hours = hourly.getOrPut(date) { LongArray(24) }
-                hours[local.hour] += millis
-            }
+            if (millis > 0) accept(local.toLocalDate(), local.hour, millis)
             cursor = segmentEnd
         }
     }

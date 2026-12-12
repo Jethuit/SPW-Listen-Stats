@@ -1,13 +1,15 @@
 package com.jethuit.spw.listenstats.ui
 
+import com.jethuit.spw.listenstats.data.JsonCache
 import kotlinx.serialization.json.*
 import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 
 /** Persist descriptors only. Never deserialize executable objects or a class loader. */
-open class HostTargetCache(val file: Path, val pluginVersion: String) {
+open class HostTargetCache(file: Path?, val pluginVersion: String) {
+    private val state = JsonCache.hostTargets(file)
+
     data class Identity(val realPath: String, val digest: String)
     fun identity(source: Path): Identity? {
         val real = source.toRealPath()
@@ -25,9 +27,9 @@ open class HostTargetCache(val file: Path, val pluginVersion: String) {
         return Identity(real.toString(), digest.digest().joinToString("") { "%02x".format(it) })
     }
     fun read(identity: Identity): HostUiTargets? {
-        if (!Files.exists(file)) return null
-        check(Files.size(file) <= 128 * 1024) { "Host cache too large" }
-        val root = Json.parseToJsonElement(Files.readString(file)).jsonObject
+        val text = state.read() ?: return null
+        check(text.length <= 128 * 1024) { "Host cache too large" }
+        val root = Json.parseToJsonElement(text).jsonObject
         if (root["format"]?.jsonPrimitive?.int != FORMAT ||
             root["plugin"]?.jsonPrimitive?.content != pluginVersion ||
             root["path"]?.jsonPrimitive?.content != identity.realPath ||
@@ -54,8 +56,8 @@ open class HostTargetCache(val file: Path, val pluginVersion: String) {
             queue?.let { QueueNotificationTarget(method(it[0]), field(it[1]), method(it[2])) },
             queueWarning)
     }
-    /** Serialize/write temporary off EDT. The caller guards only the final atomic publication. */
-    open fun prepare(identity: Identity, targets: HostUiTargets): Path {
+    /** Serialize off EDT. The caller guards only the final atomic publication. */
+    open fun prepare(identity: Identity, targets: HostUiTargets): String {
         check(targets.warnings.isEmpty())
         val caption = checkNotNull(targets.caption)
         val theme = checkNotNull(targets.theme)
@@ -63,7 +65,7 @@ open class HostTargetCache(val file: Path, val pluginVersion: String) {
         fun field(value: HostField) = buildJsonArray { add(value.owner); add(value.name); add(value.descriptor) }
         fun site(value: HostUiSite) = buildJsonArray { add(method(value.target)); add(value.caller) }
         val nav = targets.navigation
-        val text = buildJsonObject {
+        return buildJsonObject {
             put("format", FORMAT); put("plugin", pluginVersion); put("path", identity.realPath); put("sha256", identity.digest)
             put("targets", buildJsonObject {
                 put("page", site(targets.page)); put("layer", site(targets.layer))
@@ -83,14 +85,9 @@ open class HostTargetCache(val file: Path, val pluginVersion: String) {
                 put("queueNotificationWarning", targets.queueNotificationWarning?.let(::JsonPrimitive) ?: JsonNull)
             })
         }.toString()
-        Files.createDirectories(file.toAbsolutePath().parent)
-        val temporary = Files.createTempFile(file.toAbsolutePath().parent, ".host-targets-", ".tmp")
-        try { Files.writeString(temporary, text); return temporary }
-        catch (error: Throwable) { Files.deleteIfExists(temporary); throw error }
     }
-    fun publish(temporary: Path) {
-        // No non-atomic replacement fallback: failed cache storage must not affect installed hooks.
-        Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-    }
+
+    fun publish(text: String) = state.save(text)
+
     companion object { const val FORMAT = 4 }
 }

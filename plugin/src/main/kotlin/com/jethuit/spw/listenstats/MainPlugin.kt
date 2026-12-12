@@ -5,6 +5,9 @@ package com.jethuit.spw.listenstats
 
 import com.jethuit.spw.listenstats.data.BackupDialogs
 import com.jethuit.spw.listenstats.data.BackupService
+import com.jethuit.spw.listenstats.data.HistoryArchive
+import com.jethuit.spw.listenstats.data.StatsStore
+import kotlinx.coroutines.sync.Mutex
 import com.jethuit.spw.listenstats.data.StatisticsStart
 import com.jethuit.spw.listenstats.data.StatsSnapshotSession.UndoResult
 import kotlinx.coroutines.CancellationException
@@ -28,7 +31,6 @@ class MainPlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
     }
 
     @Synchronized override fun stop() {
-        PluginLog.info("stop plugin")
         val previous = session
         session = null
         previous?.close()
@@ -45,7 +47,12 @@ class MainPlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
     companion object {
         @JvmStatic
         fun openStats() {
-            val session = PluginSession.current ?: return
+            val session = PluginSession.current
+            if (session == null) {
+                if (PluginSession.isStarting()) WorkshopApi.ui.toast("听歌统计正在准备存档，请稍后再打开",
+                    WorkshopApi.Ui.ToastType.Warning)
+                return
+            }
             PluginLog.info("openStats requested from preference")
             javax.swing.SwingUtilities.invokeLater {
                 if (PluginSession.current !== session) return@invokeLater
@@ -77,12 +84,15 @@ class MainPlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
             val session = PluginSession.current?.snapshotPreload?.session ?: return
             CoroutineScope(session.pageActions + Dispatchers.Main).launch {
                 try {
-                    val start = withContext(Dispatchers.IO) { StatisticsStart.read() }
-                    if (start == 0L) {
+                    val start = withContext(Dispatchers.IO) { StatisticsStart.inspect() }
+                    if (start == null) {
                         WorkshopApi.ui.toast("当前没有设置统计起点", WorkshopApi.Ui.ToastType.Success)
                         return@launch
                     }
-                    if (!BackupDialogs.confirm("恢复全部统计", "取消统计起点，重新计入重置前后仍保留的收听记录？")) return@launch
+                    val prompt = if (start is StatisticsStart.Boundary.Damaged)
+                        "统计起点文件已损坏。清除该起点，重新计入所有仍保留的收听记录？"
+                    else "取消统计起点，重新计入重置前后仍保留的收听记录？"
+                    if (!BackupDialogs.confirm("恢复全部统计", prompt)) return@launch
                     withContext(Dispatchers.IO) { session.restore(start) }
                     WorkshopApi.ui.toast("已取消统计起点，重新打开听歌统计即可查看", WorkshopApi.Ui.ToastType.Success)
                 } catch (cancelled: CancellationException) { throw cancelled }
@@ -114,6 +124,65 @@ class MainPlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
             }
         }
 
+        private val archiveLock = Mutex()
+
+        @JvmStatic
+        fun archiveOldData() = archive(HistoryArchive.Kind.Data)
+
+        @JvmStatic
+        fun archiveOldPackages() = archive(HistoryArchive.Kind.Packages)
+
+        private fun archive(kind: HistoryArchive.Kind) {
+            val plugin = PluginSession.current ?: return
+            val session = plugin.snapshotPreload.session
+            CoroutineScope(session.pageActions + Dispatchers.Main).launch {
+                if (!archiveLock.tryLock()) {
+                    WorkshopApi.ui.toast("已有归档任务，请先完成当前操作", WorkshopApi.Ui.ToastType.Warning)
+                    return@launch
+                }
+                try {
+                    val operation = coroutineContext
+                    fun checkActive() {
+                        operation.ensureActive()
+                        if (PluginSession.current !== plugin) throw CancellationException("插件已停用")
+                    }
+                    fun requireAccess() {
+                        checkActive()
+                        if (kind == HistoryArchive.Kind.Data) {
+                            check(StatsStore.hasLibraryAccess()) { "请先授权曲库读取权限" }
+                        }
+                    }
+                    val plan = withContext(Dispatchers.IO) {
+                        requireAccess()
+                        HistoryArchive.inspect(kind, ::checkActive)
+                    }
+                    if (plan.items.isEmpty()) {
+                        WorkshopApi.ui.toast("没有可归档的${kind.label}", WorkshopApi.Ui.ToastType.Success)
+                        return@launch
+                    }
+                    val folder = BackupDialogs.chooseFolder("选择${kind.label}归档位置（建议选择其他盘）") ?: return@launch
+                    val target = withContext(Dispatchers.IO) { plan.destination(folder) }
+                    if (!BackupDialogs.confirmArchive(kind.title, plan.preview(target))) return@launch
+                    val result = withContext(Dispatchers.IO) {
+                        requireAccess()
+                        HistoryArchive.archive(plan, target, ::checkActive, ::requireAccess)
+                    }
+                    val retained = plan.items.size - result.removed
+                    val message = buildString {
+                        appendLine("已归档 ${plan.items.size} 个文件，移除原件 ${result.removed} 个（${HistoryArchive.formatSize(result.bytes)}）。")
+                        if (retained > 0) appendLine("有 $retained 个原件因文件变化或访问受限而保留。")
+                        append("归档位置：$target")
+                    }
+                    BackupDialogs.message(kind.title, message)
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (failure: Exception) {
+                    BackupService.report(kind.title, failure)
+                } finally {
+                    archiveLock.unlock()
+                }
+            }
+        }
+
         @JvmStatic
         fun writeDiagnostics() {
             val session = PluginSession.current ?: return
@@ -124,7 +193,7 @@ class MainPlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
                         permission.name to runCatching { WorkshopApi.manager.isPermissionGranted(permission) }
                             .fold({ it.toString() }, { "unavailable" })
                     }
-                    val source = runCatching { java.nio.file.Files.readString(dir.resolve("source-id.txt")).trim() }
+                    val source = runCatching { com.jethuit.spw.listenstats.data.DataFiles.sourceId(dir) }
                         .getOrDefault("unavailable")
                     val capabilities = HostCapabilitySnapshot.capture()
                     PluginLog.diagnostics(buildString {

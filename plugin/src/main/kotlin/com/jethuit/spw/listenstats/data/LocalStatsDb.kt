@@ -2,12 +2,12 @@ package com.jethuit.spw.listenstats.data
 
 import com.jethuit.spw.listenstats.PluginLog
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
+import java.lang.invoke.MethodHandles
 import java.nio.file.Files
 import java.nio.file.Path
 import java.sql.Connection
@@ -26,8 +26,19 @@ internal object LocalStatsDb {
     const val META_SOURCE_ID = "source_id"
     const val META_MIGRATED_LIVE_JSON = "migrated_live_json"
     const val META_MIGRATED_IMPORTED_SIG = "migrated_imported_sig"
-    private const val SCHEMA_VERSION = 3
+    internal const val SCHEMA_VERSION = 6
+    const val MIGRATION_FOLDER = "migration-backups"
     private const val ROLLUP_EPOCH = "rollup_inputs_epoch"
+
+    // A first play can be shorter than the autosave interval. Resolve the first-write
+    // classes while the plugin archive is still available, without writing a dummy row.
+    init {
+        val lookup = MethodHandles.lookup()
+        lookup.ensureInitialized(SessionPayload::class.java)
+        lookup.ensureInitialized(SessionPayload.Writer::class.java)
+        lookup.ensureInitialized(ListeningSpan::class.java)
+        lookup.ensureInitialized(AudioFingerprint::class.java)
+    }
 
     private val lock = Any()
     private var activePath: Path? = null
@@ -73,7 +84,21 @@ internal object LocalStatsDb {
         closeLocked()
         val connection = SqliteDriver.openReadWrite(path)
         try {
-            ensureSchema(connection)
+            connection.createStatement().use { statement ->
+                statement.execute("PRAGMA wal_autocheckpoint=256")
+                statement.execute("PRAGMA journal_size_limit=1048576")
+            }
+            ensureSchema(connection, path)
+            // Reclaim a large WAL left by earlier builds. Never wait for another reader to finish.
+            if (path.resolveSibling("$FILE_NAME-wal").toFile().length() > 1_048_576L) {
+                runCatching {
+                    connection.createStatement().use { sql ->
+                        sql.execute("PRAGMA busy_timeout=0")
+                        try { sql.execute("PRAGMA wal_checkpoint(TRUNCATE)") }
+                        finally { sql.execute("PRAGMA busy_timeout=4000") }
+                    }
+                }.onFailure { PluginLog.error("deferred WAL checkpoint", it) }
+            }
             activeConnection = connection
             activePath = path
             return connection
@@ -83,7 +108,31 @@ internal object LocalStatsDb {
         }
     }
 
-    private fun ensureSchema(connection: Connection) {
+    private fun backupBeforeUpgrade(connection: Connection, path: Path, version: Int) {
+        val folder = Files.createDirectories(path.resolveSibling(MIGRATION_FOLDER))
+        val temporary = Files.createTempFile(folder, ".listen-stats-", ".tmp")
+        try {
+            // VACUUM INTO includes committed WAL pages, unlike copying the main file.
+            connection.prepareStatement("VACUUM INTO ?").use { statement ->
+                statement.setString(1, temporary.toString())
+                statement.execute()
+            }
+            SqliteDriver.openReadOnly(temporary).use { backup ->
+                backup.createStatement().use { statement ->
+                    statement.executeQuery("PRAGMA quick_check").use { result ->
+                        check(result.next() && result.getString(1) == "ok") { "统计数据库升级前副本校验失败" }
+                    }
+                }
+            }
+            val target = folder.resolve("listen-stats-v$version-${UUID.randomUUID()}.db")
+            Files.move(temporary, target)
+            PluginLog.info("Saved pre-upgrade database at $target")
+        } finally {
+            Files.deleteIfExists(temporary)
+        }
+    }
+
+    private fun ensureSchema(connection: Connection, path: Path) {
         val currentVersion = connection.createStatement().use { statement ->
             statement.executeQuery("PRAGMA user_version").use { rows ->
                 if (rows.next()) rows.getInt(1) else 0
@@ -93,6 +142,10 @@ internal object LocalStatsDb {
             error("本地统计数据库版本过新 (v$currentVersion)，请更新插件")
         }
         if (currentVersion == SCHEMA_VERSION) return
+        val existing = currentVersion > 0 || connection.createStatement().use { statement ->
+            statement.executeQuery("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1").use { it.next() }
+        }
+        if (existing) backupBeforeUpgrade(connection, path, currentVersion)
 
         connection.autoCommit = false
         try {
@@ -141,9 +194,6 @@ internal object LocalStatsDb {
                 )
                 statement.executeUpdate(
                     "CREATE INDEX IF NOT EXISTS idx_live_sessions_track ON live_sessions(track_id, seq)"
-                )
-                statement.executeUpdate(
-                    "CREATE INDEX IF NOT EXISTS idx_live_sessions_rejected ON live_sessions(seq) WHERE rejected_host_ids <> '[]'"
                 )
                 statement.executeUpdate(
                     """
@@ -218,6 +268,24 @@ internal object LocalStatsDb {
                     ) WITHOUT ROWID
                     """.trimIndent()
                 )
+                statement.executeUpdate("""
+                    CREATE TABLE IF NOT EXISTS imported_event_fingerprints (
+                        batch_id INTEGER NOT NULL REFERENCES import_batches(batch_id) ON DELETE CASCADE,
+                        seq INTEGER NOT NULL,
+                        source_batch_id INTEGER NOT NULL CHECK (source_batch_id < batch_id),
+                        source_seq INTEGER NOT NULL,
+                        audio_fingerprint TEXT NOT NULL,
+                        PRIMARY KEY (batch_id, seq),
+                        FOREIGN KEY (source_batch_id, source_seq) REFERENCES imported_events(batch_id, seq)
+                    ) WITHOUT ROWID
+                """.trimIndent())
+                statement.executeUpdate("""
+                    CREATE INDEX IF NOT EXISTS idx_imported_event_fingerprint_source
+                    ON imported_event_fingerprints(source_batch_id, source_seq)
+                """.trimIndent())
+                statement.executeUpdate("CREATE INDEX IF NOT EXISTS idx_imported_event_id ON imported_events(event_id)")
+                SessionPayload.upgrade(connection)
+                statement.executeUpdate("DELETE FROM statistics_rollup_snapshot")
                 statement.executeUpdate("PRAGMA user_version = $SCHEMA_VERSION")
             }
             advanceRollupEpoch(connection)
@@ -293,6 +361,27 @@ internal object LocalStatsDb {
 
     fun readMeta(directory: Path, key: String): String? = withConnection(directory) { connection ->
         readMetaLocked(connection, key)
+    }
+
+    /** Standalone state changes may replace the last on-disk copy of a legacy file. */
+    fun saveMeta(directory: Path, key: String, value: String?) = withConnection(directory) { connection ->
+        check(connection.autoCommit)
+        connection.createStatement().use { sql ->
+            sql.execute("PRAGMA synchronous=FULL")
+            try {
+                if (value == null) {
+                    connection.prepareStatement("DELETE FROM meta WHERE key = ?").use { delete ->
+                        delete.setString(1, key)
+                        delete.executeUpdate()
+                    }
+                } else {
+                    writeMetaLocked(connection, key, value)
+                }
+                check(readMetaLocked(connection, key) == value) { "本地状态写入校验失败" }
+            } finally {
+                sql.execute("PRAGMA synchronous=NORMAL")
+            }
+        }
     }
 
     private fun readMetaLocked(connection: Connection, key: String): String? {
@@ -379,6 +468,19 @@ internal object LocalStatsDb {
         UUID.fromString(text).toString().takeIf { it.equals(text, ignoreCase = true) }
     }.getOrNull()
 
+    /** Inspect only. An archive preview must never create or upgrade a database. */
+    fun migratedFiles(directory: Path): Set<String> = SqliteDriver.openReadOnly(databasePath(directory)).use { db ->
+        db.createStatement().use { statement ->
+            statement.executeQuery("PRAGMA user_version").use { rows ->
+                check(rows.next() && rows.getInt(1) == SCHEMA_VERSION) { "统计数据库尚未完成升级，未归档任何文件" }
+            }
+        }
+        buildSet {
+            if (readMetaLocked(db, META_MIGRATED_LIVE_JSON) == "1") add("live-sessions.json")
+            if (!readMetaLocked(db, META_MIGRATED_IMPORTED_SIG).isNullOrBlank()) addAll(BackupService.legacyImportFiles)
+        }
+    }
+
     fun isLiveJsonMigrated(directory: Path): Boolean =
         readMeta(directory, META_MIGRATED_LIVE_JSON) == "1"
 
@@ -394,7 +496,7 @@ internal object LocalStatsDb {
         ById("WHERE id = ?"),
         ByTrack("WHERE track_id = ?"),
         Open("WHERE finalized = 0"),
-        Rejected("WHERE rejected_host_ids <> '[]'")
+        Rejected("WHERE id IN (SELECT session_key FROM session_links WHERE batch_id = 0 AND rejected = 1)")
     }
 
     fun nextLiveSequence(directory: Path): Int = withConnection(directory) { connection ->
@@ -419,7 +521,8 @@ internal object LocalStatsDb {
     fun readLiveSessions(
         directory: Path,
         selection: LiveRows,
-        value: String? = null
+        value: String? = null,
+        onInvalidRow: (id: String, seq: Int) -> Unit = { _, seq -> PluginLog.error("invalid live session at seq=$seq") }
     ): List<LiveRow> = withConnection(directory) { connection ->
         PerformanceProbe.mark("LocalStatsDb.readLiveSessions.${selection.name}")
         val result = ArrayList<LiveRow>()
@@ -427,51 +530,55 @@ internal object LocalStatsDb {
             SELECT id, track_id, start_time_ms, duration_ms, title, artist, album, album_artist,
                    track_duration_ms, finalized, approximate, host_id, host_aliases,
                    first_position_ms, last_position_ms, lifecycle_id, rejected_host_ids,
-                   observed_origin_ms, path, spans_json, seq, rowid, audio_fingerprint
+                   observed_origin_ms, path, spans_json, seq, rowid, audio_fingerprint, span_count, precise_count, link_count
             FROM live_sessions
             ${selection.where}
             ORDER BY seq ASC, rowid ASC
         """.trimIndent()
-        connection.prepareStatement(sql).use { statement ->
-            if (value != null) statement.setString(1, value)
-            statement.executeQuery().use { rows ->
-                while (rows.next()) {
-                    val spans = decodeSpans(rows.getString(20)).toMutableList()
-                    val durationMs = rows.getLong(4)
-                    require(durationMs >= 0 && spans.all { it.durationMs > 0 }) { "实时会话片段不合法" }
-                    var repaired = false
-                    for (index in 1 until spans.size) {
-                        val previous = spans[index - 1]
-                        val end = previous.startMs + previous.durationMs
-                        if (spans[index].startMs < end) {
-                            spans[index] = spans[index].copy(startMs = end)
-                            repaired = true
+        SessionPayload.Reader(connection).use { reader ->
+            connection.prepareStatement(sql).use { statement ->
+                if (value != null) statement.setString(1, value)
+                statement.executeQuery().use { rows ->
+                    while (rows.next()) {
+                        val durationMs: Long
+                        val payload: SessionPayload
+                        try {
+                            durationMs = rows.getString(4).toLong()
+                            require(rows.getString(20) == "[]" && rows.getString(13) == "[]" && rows.getString(17) == "[]")
+                            payload = reader.read(0, rows.getString(1), rows.getInt(24), rows.getInt(25), rows.getInt(26))
+                            payload.validateLive(durationMs)
+                        } catch (_: IllegalArgumentException) {
+                            onInvalidRow(rows.getString(1), rows.getInt(21))
+                            continue
                         }
+                        // Only repair clock placement after validating the original total.
+                        val spans = payload.spans.toMutableList()
+                        val repaired = repairClockOverlaps(spans)
+                        val session = LiveSession(
+                            id = rows.getString(1),
+                            trackId = rows.getString(2),
+                            startTimeMs = rows.getLong(3),
+                            durationMs = durationMs,
+                            title = rows.getString(5),
+                            artist = rows.getString(6),
+                            album = rows.getString(7),
+                            albumArtist = rows.getString(8),
+                            trackDurationMs = rows.getLong(9),
+                            finalized = rows.getInt(10) != 0,
+                            spans = spans,
+                            approximate = repaired || rows.getInt(11) != 0,
+                            hostId = rows.getString(12),
+                            hostAliases = payload.aliases,
+                            firstPositionMs = rows.getNullableLong(14),
+                            lastPositionMs = rows.getNullableLong(15),
+                            lifecycleId = rows.getString(16),
+                            rejectedHostIds = payload.rejected,
+                            observedOriginMs = rows.getNullableLong(18),
+                            path = rows.getString(19),
+                            audioFingerprint = rows.getString(23)?.takeIf(AudioFingerprint::isSupported)
+                        )
+                        result += LiveRow(rows.getInt(21), session, repaired, rows.getLong(22))
                     }
-                    val session = LiveSession(
-                        id = rows.getString(1),
-                        trackId = rows.getString(2),
-                        startTimeMs = rows.getLong(3),
-                        durationMs = durationMs,
-                        title = rows.getString(5),
-                        artist = rows.getString(6),
-                        album = rows.getString(7),
-                        albumArtist = rows.getString(8),
-                        trackDurationMs = rows.getLong(9),
-                        finalized = rows.getInt(10) != 0,
-                        spans = spans,
-                        approximate = repaired || rows.getInt(11) != 0,
-                        hostId = rows.getString(12),
-                        hostAliases = decodeStringSet(rows.getString(13)),
-                        firstPositionMs = rows.getNullableLong(14),
-                        lastPositionMs = rows.getNullableLong(15),
-                        lifecycleId = rows.getString(16),
-                        rejectedHostIds = decodeStringSet(rows.getString(17)),
-                        observedOriginMs = rows.getNullableLong(18),
-                        path = rows.getString(19),
-                        audioFingerprint = rows.getString(23)?.takeIf(AudioFingerprint::isSupported)
-                    )
-                    result += LiveRow(rows.getInt(21), session, repaired, rows.getLong(22))
                 }
             }
         }
@@ -523,41 +630,49 @@ internal object LocalStatsDb {
                 id, seq, track_id, start_time_ms, duration_ms, title, artist, album, album_artist,
                 track_duration_ms, finalized, approximate, host_id, host_aliases,
                 first_position_ms, last_position_ms, lifecycle_id, rejected_host_ids,
-                observed_origin_ms, path, spans_json, audio_fingerprint
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                observed_origin_ms, path, spans_json, audio_fingerprint, span_count, precise_count, link_count
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """.trimIndent()
-        connection.prepareStatement(sql).use { statement ->
-            var pendingBatch = 0
-            for ((seq, session) in entries) {
-                statement.setString(1, session.id)
-                statement.setInt(2, seq)
-                statement.setString(3, session.trackId)
-                statement.setLong(4, session.startTimeMs)
-                statement.setLong(5, session.durationMs)
-                statement.setString(6, session.title)
-                statement.setString(7, session.artist)
-                statement.setString(8, session.album)
-                statement.setString(9, session.albumArtist)
-                statement.setLong(10, session.trackDurationMs)
-                statement.setInt(11, if (session.finalized) 1 else 0)
-                statement.setInt(12, if (session.approximate) 1 else 0)
-                statement.setNullableString(13, session.hostId)
-                statement.setString(14, encodeStringSet(session.hostAliases))
-                statement.setNullableLong(15, session.firstPositionMs)
-                statement.setNullableLong(16, session.lastPositionMs)
-                statement.setNullableString(17, session.lifecycleId)
-                statement.setString(18, encodeStringSet(session.rejectedHostIds))
-                statement.setNullableLong(19, session.observedOriginMs)
-                statement.setString(20, session.path)
-                statement.setString(21, encodeSpans(session.recordedSpans()))
-                statement.setNullableString(22, session.audioFingerprint?.takeIf(AudioFingerprint::isSupported))
-                statement.addBatch()
-                if (++pendingBatch >= 1_000) {
-                    statement.executeBatch()
-                    pendingBatch = 0
+        SessionPayload.Writer(connection).use { writer ->
+            connection.prepareStatement(sql).use { statement ->
+                var pendingBatch = 0
+                for ((seq, session) in entries) {
+                    statement.setString(1, session.id)
+                    statement.setInt(2, seq)
+                    statement.setString(3, session.trackId)
+                    statement.setLong(4, session.startTimeMs)
+                    statement.setLong(5, session.durationMs)
+                    statement.setString(6, session.title)
+                    statement.setString(7, session.artist)
+                    statement.setString(8, session.album)
+                    statement.setString(9, session.albumArtist)
+                    statement.setLong(10, session.trackDurationMs)
+                    statement.setInt(11, if (session.finalized) 1 else 0)
+                    statement.setInt(12, if (session.approximate) 1 else 0)
+                    statement.setNullableString(13, session.hostId)
+                    statement.setString(14, "[]")
+                    statement.setNullableLong(15, session.firstPositionMs)
+                    statement.setNullableLong(16, session.lastPositionMs)
+                    statement.setNullableString(17, session.lifecycleId)
+                    statement.setString(18, "[]")
+                    statement.setNullableLong(19, session.observedOriginMs)
+                    statement.setString(20, session.path)
+                    val payload = SessionPayload(session.recordedSpans(), session.hostAliases, session.rejectedHostIds)
+                    payload.validateLive(session.durationMs)
+                    writer.replaceLive(session.id, payload)
+                    payload.bindCounts(statement, 23)
+                    statement.setString(21, "[]")
+                    statement.setNullableString(22, session.audioFingerprint?.takeIf(AudioFingerprint::isSupported))
+                    statement.addBatch()
+                    if (++pendingBatch >= 1_000) {
+                        statement.executeBatch()
+                        writer.flush()
+                        pendingBatch = 0
+                    }
                 }
+                if (pendingBatch > 0) statement.executeBatch()
+                writer.flush()
             }
-            if (pendingBatch > 0) statement.executeBatch()
         }
     }
 
@@ -572,51 +687,106 @@ internal object LocalStatsDb {
 
     fun readAllImported(directory: Path): BackupBundle = withConnection(directory) { connection ->
         val events = ArrayList<ListeningEvent>()
+        var skipped = forEachImportedEvent(connection) { event, _, _ -> events.add(event) }
+        val legacy = readLegacyLocked(connection) { skipped++ }
+        if (skipped > 0) PluginLog.error("skipped $skipped unreadable import batch rows; originals preserved")
+        BackupBundle(events, legacy, skipped)
+    }
+
+    private fun forEachImportedEvent(
+        connection: Connection,
+        eventIds: List<String>? = null,
+        visit: (ListeningEvent, Long, Int) -> Unit
+    ): Int {
+        val filter = eventIds?.indices?.joinToString(",") { "?${it + 1}" }?.let { "WHERE e.event_id IN ($it)" }.orEmpty()
+        // For a small import, find the full rows first, then look up their fingerprint references.
+        val references = if (eventIds == null) "imported_event_fingerprints f LEFT JOIN imported_events e"
+            else "imported_events e CROSS JOIN imported_event_fingerprints f"
+        val columns = """e.event_id, e.library_id, e.track_id, e.title, e.artist, e.album, e.album_artist,
+                         e.track_duration_ms, e.path, e.approximate, e.aliases_json, e.spans_json, e.precise_spans_json"""
+        val source = "e.batch_id AS owner_batch, e.seq AS owner_seq, e.span_count, e.precise_count, e.link_count"
         val eventSql = """
-            SELECT event_id, library_id, track_id, title, artist, album, album_artist,
-                   track_duration_ms, path, approximate, aliases_json, spans_json, precise_spans_json, audio_fingerprint
-            FROM imported_events
-            ORDER BY batch_id ASC, seq ASC
+            SELECT $columns, e.audio_fingerprint, e.batch_id AS batch_id, e.seq AS seq, 0, $source
+            FROM imported_events e $filter
+            UNION ALL
+            SELECT $columns, f.audio_fingerprint, f.batch_id, f.seq, 1, $source
+            FROM $references ON e.batch_id = f.source_batch_id AND e.seq = f.source_seq
+            $filter
+            ${if (eventIds == null) "ORDER BY batch_id, seq" else ""}
         """.trimIndent()
-        connection.createStatement().use { statement ->
-            statement.executeQuery(eventSql).use { rows ->
-                while (rows.next()) {
-                    val track = TrackMeta(
-                        id = rows.getString(3),
-                        title = rows.getString(4),
-                        artist = rows.getString(5),
-                        album = rows.getString(6),
-                        albumArtist = rows.getString(7),
-                        durationMs = rows.getLong(8),
-                        path = rows.getString(9)
-                    )
-                    val preciseJson = rows.getString(13)
-                    events += ListeningEvent(
-                        id = rows.getString(1),
-                        track = track,
-                        spans = decodeSpans(rows.getString(12)),
-                        aliases = decodeStringSet(rows.getString(11)),
-                        approximate = rows.getInt(10) != 0,
-                        libraryId = rows.getString(2),
-                        preciseSpans = preciseJson?.let(::decodeSpans),
-                        audioFingerprint = rows.getString(14)?.takeIf(AudioFingerprint::isSupported)
-                    )
+        var skipped = 0
+        SessionPayload.Reader(connection).use { reader ->
+            connection.prepareStatement(eventSql).use { statement ->
+                eventIds?.forEachIndexed { index, id -> statement.setString(index + 1, id) }
+                statement.executeQuery().use { rows ->
+                    while (rows.next()) {
+                        val event = try {
+                            val id = requireNotNull(rows.getString(1)) { "指纹引用缺少原记录" }
+                            val libraryId = rows.getString(2)
+                            require(id.isNotBlank() && id.length <= 16_384)
+                            UUID.fromString(libraryId)
+                            val fingerprint = rows.getString(14)?.takeIf(AudioFingerprint::isSupported)
+                            require(rows.getInt(17) == 0 || fingerprint != null)
+                            val track = TrackMeta(
+                                id = rows.getString(3),
+                                title = rows.getString(4),
+                                artist = rows.getString(5),
+                                album = rows.getString(6),
+                                albumArtist = rows.getString(7),
+                                durationMs = rows.getString(8).toLong(),
+                                path = rows.getString(9)
+                            )
+                            require(BackupCodec.validTrack(track))
+                            require(rows.getString(11) == "[]" && rows.getString(12) == "[]" && rows.getString(13) == null)
+                            val payload = reader.read(rows.getLong(18), rows.getString(19),
+                                rows.getInt(20), rows.getInt(21), rows.getInt(22))
+                            ListeningEvent(
+                                id = id,
+                                track = track,
+                                spans = payload.spans,
+                                aliases = payload.aliases,
+                                approximate = when (rows.getString(10)) {
+                                    "0" -> false
+                                    "1" -> true
+                                    else -> throw IllegalArgumentException("无效的近似记录标记")
+                                },
+                                libraryId = libraryId,
+                                preciseSpans = payload.precise,
+                                audioFingerprint = fingerprint
+                            )
+                        } catch (_: IllegalArgumentException) {
+                            skipped++
+                            continue
+                        }
+                        visit(event, rows.getLong(15), rows.getInt(16))
+                    }
                 }
             }
         }
-
-        BackupBundle(events, readLegacyLocked(connection))
+        return skipped
     }
 
-    private fun readLegacyLocked(connection: Connection): LegacyTotals {
+    private fun readLegacyLocked(connection: Connection, onInvalidRow: () -> Unit = { error("旧版导入汇总损坏") }): LegacyTotals {
         val hours = linkedMapOf<LocalDate, LongArray>()
         connection.createStatement().use { statement ->
             statement.executeQuery(
                 "SELECT local_date, hours_json FROM imported_legacy_hours ORDER BY batch_id ASC, local_date ASC"
             ).use { rows ->
                 while (rows.next()) {
-                    val date = LocalDate.parse(rows.getString(1))
-                    val incoming = decodeHours(rows.getString(2))
+                    val date = try {
+                        LocalDate.parse(rows.getString(1))
+                    } catch (_: java.time.format.DateTimeParseException) {
+                        onInvalidRow()
+                        continue
+                    }
+                    val incoming = try {
+                        decodeHours(rows.getString(2)).also { hours ->
+                            require(date.year in 1970..9999 && hours.all { it in 0..86_400_000L })
+                        }
+                    } catch (_: IllegalArgumentException) {
+                        onInvalidRow()
+                        continue
+                    }
                     val target = hours.getOrPut(date) { LongArray(24) }
                     for (hour in 0..23) target[hour] = maxOf(target[hour], incoming[hour])
                 }
@@ -640,10 +810,14 @@ internal object LocalStatsDb {
                         artist = rows.getString(3),
                         album = rows.getString(4),
                         albumArtist = rows.getString(5),
-                        durationMs = rows.getLong(6),
+                        durationMs = rows.getString(6).toLongOrNull() ?: -1L,
                         path = rows.getString(7)
                     )
-                    val count = rows.getInt(8)
+                    val count = rows.getString(8).toIntOrNull()
+                    if (!BackupCodec.validTrack(track) || count == null || count < 0) {
+                        onInvalidRow()
+                        continue
+                    }
                     val existing = tracks[track.id]
                     tracks[track.id] = if (existing == null) track else ListeningEvents.mergeTrack(existing, track)
                     counts[track.id] = maxOf(counts[track.id] ?: 0, count)
@@ -659,10 +833,43 @@ internal object LocalStatsDb {
         events: List<ListeningEvent>,
         legacy: LegacyTotals,
         importedAt: Long = System.currentTimeMillis()
+    ): Long = appendImport(directory, sourceName, importedAt) { accept ->
+        events.forEach(accept)
+        legacy
+    }
+
+    fun appendImport(
+        directory: Path,
+        sourceName: String,
+        importedAt: Long = System.currentTimeMillis(),
+        read: ((ListeningEvent) -> Unit) -> LegacyTotals
     ): Long = withConnection(directory) { connection ->
         connection.autoCommit = false
         try {
-            val batchId = insertImportBatchLocked(connection, sourceName, events, legacy, importedAt)
+            val batchId = createBatch(connection, sourceName, importedAt)
+            val chunk = ArrayList<ListeningEvent>(400)
+            var written = 0
+            fun flush() {
+                if (chunk.isEmpty()) return
+                val missing = chunk.toHashSet()
+                val wanted = chunk.asSequence().filter { it.audioFingerprint != null }
+                    .map { it.copy(audioFingerprint = null) }.toHashSet()
+                val sources = HashMap<ListeningEvent, ImportRow>()
+                forEachImportedEvent(connection, chunk.map { it.id }.distinct()) { event, sourceBatch, seq ->
+                    missing.remove(event)
+                    if (sourceBatch < batchId && wanted.remove(event)) sources[event] = ImportRow(sourceBatch, seq)
+                }
+                val additions = chunk.filter { it in missing }
+                insertEvents(connection, batchId, written, additions, sources)
+                written += additions.size
+                chunk.clear()
+            }
+            val legacy = read { event ->
+                chunk.add(event)
+                if (chunk.size == 400) flush()
+            }
+            flush()
+            finishBatch(connection, batchId, written, legacy)
             advanceRollupEpoch(connection)
             connection.commit()
             batchId
@@ -674,23 +881,44 @@ internal object LocalStatsDb {
         }
     }
 
-    fun replaceImportedFromLegacyJson(
+    fun canMigrateImports(directory: Path): Boolean =
+        !Files.isRegularFile(databasePath(directory)) || withConnection(directory, ::canMigrateImports)
+
+    private fun canMigrateImports(connection: Connection): Boolean {
+        if (readMetaLocked(connection, META_MIGRATED_IMPORTED_SIG) != null) return false
+        // AUTOINCREMENT retains the last batch ID even after the user undoes every import.
+        return connection.createStatement().use { statement ->
+            statement.executeQuery("""
+                SELECT NOT EXISTS (SELECT 1 FROM import_batches)
+                   AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'import_batches' AND seq > 0)
+            """.trimIndent()).use { rows ->
+                check(rows.next())
+                rows.getBoolean(1)
+            }
+        }
+    }
+
+    fun migrateImportedJson(
         directory: Path,
         signature: String,
         batches: List<Pair<String, BackupBundle>>,
         importedAt: Long = System.currentTimeMillis()
-    ) = withConnection(directory) { connection ->
+    ): Boolean = withConnection(directory) { connection ->
         connection.autoCommit = false
         try {
-            connection.createStatement().use { statement ->
-                statement.executeUpdate("DELETE FROM import_batches")
+            if (!canMigrateImports(connection)) {
+                connection.commit()
+                return@withConnection false
             }
             for ((sourceName, bundle) in batches) {
-                insertImportBatchLocked(connection, sourceName, bundle.events, bundle.legacy, importedAt)
+                val batchId = createBatch(connection, sourceName, importedAt)
+                insertEvents(connection, batchId, 0, bundle.events, emptyMap())
+                finishBatch(connection, batchId, bundle.events.size, bundle.legacy)
             }
             writeMetaLocked(connection, META_MIGRATED_IMPORTED_SIG, signature)
             advanceRollupEpoch(connection)
             connection.commit()
+            true
         } catch (failure: Throwable) {
             runCatching { connection.rollback() }
             throw failure
@@ -727,68 +955,83 @@ internal object LocalStatsDb {
         }
     }
 
-    private fun insertImportBatchLocked(
-        connection: Connection,
-        sourceName: String,
-        events: List<ListeningEvent>,
-        legacy: LegacyTotals,
-        importedAt: Long
-    ): Long {
-        val batchId = connection.prepareStatement(
+    private data class ImportRow(val batchId: Long, val seq: Int)
+
+    private fun createBatch(connection: Connection, sourceName: String, importedAt: Long): Long {
+        return connection.prepareStatement(
             """
             INSERT INTO import_batches (imported_at, source_name, event_count, legacy_hour_count, legacy_track_count)
-            VALUES (?, ?, ?, ?, ?)
+            VALUES (?, ?, 0, 0, 0)
             """.trimIndent(),
             Statement.RETURN_GENERATED_KEYS
         ).use { statement ->
             statement.setLong(1, importedAt)
             statement.setString(2, sourceName)
-            statement.setInt(3, events.size)
-            statement.setInt(4, legacy.hours.size)
-            statement.setInt(5, legacy.tracks.size)
             statement.executeUpdate()
             statement.generatedKeys.use { keys ->
                 check(keys.next()) { "创建导入批次失败" }
                 keys.getLong(1)
             }
         }
+    }
 
-        if (events.isNotEmpty()) {
-            val sql = """
-                INSERT INTO imported_events (
-                    batch_id, seq, event_id, library_id, track_id, title, artist, album, album_artist,
-                    track_duration_ms, path, approximate, aliases_json, spans_json, precise_spans_json, audio_fingerprint
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """.trimIndent()
+    private fun insertEvents(
+        connection: Connection, batchId: Long, offset: Int,
+        events: List<ListeningEvent>, sources: Map<ListeningEvent, ImportRow>
+    ) {
+        if (events.isEmpty()) return
+        val sql = """
+            INSERT INTO imported_events (
+                batch_id, seq, event_id, library_id, track_id, title, artist, album, album_artist,
+                track_duration_ms, path, approximate, aliases_json, spans_json, precise_spans_json, audio_fingerprint,
+                span_count, precise_count, link_count
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """.trimIndent()
+        val referenceSql = """
+            INSERT INTO imported_event_fingerprints (batch_id, seq, source_batch_id, source_seq, audio_fingerprint)
+            VALUES (?, ?, ?, ?, ?)
+        """.trimIndent()
+        SessionPayload.Writer(connection).use { writer ->
             connection.prepareStatement(sql).use { statement ->
-                var pendingBatch = 0
-                events.forEachIndexed { index, event ->
-                    statement.setLong(1, batchId)
-                    statement.setInt(2, index)
-                    statement.setString(3, event.id)
-                    statement.setString(4, event.libraryId)
-                    statement.setString(5, event.track.id)
-                    statement.setString(6, event.track.title)
-                    statement.setString(7, event.track.artist)
-                    statement.setString(8, event.track.album)
-                    statement.setString(9, event.track.albumArtist)
-                    statement.setLong(10, event.track.durationMs)
-                    statement.setString(11, event.track.path)
-                    statement.setInt(12, if (event.approximate) 1 else 0)
-                    statement.setString(13, encodeStringSet(event.aliases))
-                    statement.setString(14, encodeSpans(event.spans))
-                    statement.setNullableString(15, event.preciseSpans?.let(::encodeSpans))
-                    statement.setNullableString(16, event.audioFingerprint?.takeIf(AudioFingerprint::isSupported))
-                    statement.addBatch()
-                    if (++pendingBatch >= 1_000) {
-                        statement.executeBatch()
-                        pendingBatch = 0
+                connection.prepareStatement(referenceSql).use { reference ->
+                    events.forEachIndexed { index, event ->
+                        val seq = offset + index
+                        val fingerprint = event.audioFingerprint?.takeIf(AudioFingerprint::isSupported)
+                        val source = if (fingerprint == null || sources.isEmpty()) null
+                            else sources[event.copy(audioFingerprint = null)]
+                        if (source == null) {
+                            val payload = SessionPayload(event.spans, event.aliases, precise = event.preciseSpans)
+                            writer.insert(batchId, seq.toString(), payload)
+                            statement.addFullImportEvent(batchId, seq, event, fingerprint, payload)
+                        } else {
+                            reference.setLong(1, batchId)
+                            reference.setInt(2, seq)
+                            reference.setLong(3, source.batchId)
+                            reference.setInt(4, source.seq)
+                            reference.setString(5, fingerprint)
+                            reference.addBatch()
+                        }
+                        if ((index + 1) % 1_000 == 0 || index == events.lastIndex) {
+                            statement.executeBatch()
+                            reference.executeBatch()
+                            writer.flush()
+                        }
                     }
                 }
-                if (pendingBatch > 0) statement.executeBatch()
             }
         }
+    }
 
+    private fun finishBatch(connection: Connection, batchId: Long, written: Int, legacy: LegacyTotals) {
+        connection.prepareStatement("""
+            UPDATE import_batches SET event_count=?, legacy_hour_count=?, legacy_track_count=? WHERE batch_id=?
+        """.trimIndent()).use { statement ->
+            statement.setInt(1, written)
+            statement.setInt(2, legacy.hours.size)
+            statement.setInt(3, legacy.tracks.size)
+            statement.setLong(4, batchId)
+            statement.executeUpdate()
+        }
         if (legacy.hours.isNotEmpty()) {
             connection.prepareStatement(
                 "INSERT INTO imported_legacy_hours (batch_id, local_date, hours_json) VALUES (?, ?, ?)"
@@ -826,35 +1069,27 @@ internal object LocalStatsDb {
                 statement.executeBatch()
             }
         }
-        return batchId
     }
 
-    private fun encodeStringSet(values: Set<String>): String =
-        if (values.isEmpty()) "[]"
-        else buildJsonArray { values.sorted().forEach { add(JsonPrimitive(it)) } }.toString()
-
-    private fun decodeStringSet(text: String): Set<String> {
-        if (text == "[]" || text.isBlank()) return emptySet()
-        return Json.parseToJsonElement(text).jsonArray.map { it.jsonPrimitive.content }.toSet()
-    }
-
-    private fun encodeSpans(spans: List<ListeningSpan>): String =
-        if (spans.isEmpty()) "[]"
-        else buildJsonArray {
-            spans.forEach { span ->
-                add(buildJsonArray {
-                    add(JsonPrimitive(span.startMs))
-                    add(JsonPrimitive(span.durationMs))
-                })
-            }
-        }.toString()
-
-    private fun decodeSpans(text: String): List<ListeningSpan> {
-        if (text == "[]" || text.isBlank()) return emptyList()
-        return Json.parseToJsonElement(text).jsonArray.map { element ->
-            val pair = element.jsonArray
-            ListeningSpan(pair[0].jsonPrimitive.long, pair[1].jsonPrimitive.long)
-        }
+    private fun PreparedStatement.addFullImportEvent(batchId: Long, seq: Int, event: ListeningEvent, fingerprint: String?, payload: SessionPayload) {
+        setLong(1, batchId)
+        setInt(2, seq)
+        setString(3, event.id)
+        setString(4, event.libraryId)
+        setString(5, event.track.id)
+        setString(6, event.track.title)
+        setString(7, event.track.artist)
+        setString(8, event.track.album)
+        setString(9, event.track.albumArtist)
+        setLong(10, event.track.durationMs)
+        setString(11, event.track.path)
+        setInt(12, if (event.approximate) 1 else 0)
+        setString(13, "[]")
+        setString(14, "[]")
+        setNullableString(15, null)
+        setNullableString(16, fingerprint)
+        payload.bindCounts(this, 17)
+        addBatch()
     }
 
     private fun encodeHours(hours: LongArray): String =

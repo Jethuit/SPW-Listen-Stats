@@ -11,6 +11,8 @@ import java.util.concurrent.atomic.AtomicReference
 import javax.swing.JDialog
 import javax.swing.JFileChooser
 import javax.swing.JOptionPane
+import javax.swing.JScrollPane
+import javax.swing.JTextArea
 import javax.swing.filechooser.FileNameExtensionFilter
 import kotlin.concurrent.thread
 import kotlin.coroutines.resume
@@ -47,13 +49,21 @@ internal object BackupDialogs {
             }
         }
 
-    suspend fun chooseFile(export: Boolean): Path? {
-        val title = if (export) "导出听歌统计备份" else "导入听歌统计备份"
+    suspend fun chooseFolder(title: String): Path? = choose(title, folder = true)
+
+    suspend fun chooseFile(export: Boolean): Path? =
+        choose(if (export) "导出听歌统计备份" else "导入听歌统计备份", export = export)
+
+    private suspend fun choose(title: String, export: Boolean = false, folder: Boolean = false): Path? {
         return show(title) {
             val chooser = object : JFileChooser() { fun window() = createDialog(null) }
             chooser.dialogTitle = title
             chooser.dialogType = if (export) JFileChooser.SAVE_DIALOG else JFileChooser.OPEN_DIALOG
-            if (export) {
+            if (folder) {
+                chooser.fileSelectionMode = JFileChooser.DIRECTORIES_ONLY
+                chooser.isAcceptAllFileFilterUsed = false
+                chooser.approveButtonText = "选择文件夹"
+            } else if (export) {
                 val compressed = FileNameExtensionFilter("听歌统计压缩备份 (*.spwstats.gz)", "gz")
                 val plain = FileNameExtensionFilter("JSON 备份 (*.json)", "json")
                 chooser.addChoosableFileFilter(compressed)
@@ -71,6 +81,19 @@ internal object BackupDialogs {
             }
             dialog to { selected }
         }
+    }
+
+    suspend fun confirmArchive(title: String, details: String): Boolean = show(title) {
+        val preview = JTextArea(details, 13, 52).apply {
+            isEditable = false
+            lineWrap = true
+            wrapStyleWord = true
+            caretPosition = 0
+        }
+        val options = arrayOf("归档并移除原件", "取消")
+        val pane = JOptionPane(JScrollPane(preview), JOptionPane.QUESTION_MESSAGE, JOptionPane.DEFAULT_OPTION,
+            null, options, options.last())
+        pane.createDialog(null, title) to { pane.value == options.first() }
     }
 
     suspend fun confirm(title: String, text: String): Boolean = show(title) {

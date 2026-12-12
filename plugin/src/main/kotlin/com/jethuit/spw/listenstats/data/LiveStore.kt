@@ -13,7 +13,6 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.math.abs
 
 data class LiveSession(
     val id: String,
@@ -43,7 +42,7 @@ data class LiveSession(
     fun recordedSpans(): List<ListeningSpan> =
         if (spans.isEmpty() && durationMs > 0) listOf(ListeningSpan(startTimeMs, durationMs)) else spans.toList()
     fun trackMeta() = TrackMeta(trackId, title, artist, album, albumArtist, trackDurationMs, path)
-    fun event(libraryId: String = DataFiles.sourceId()) = ListeningEvent("live:$id",
+    fun event(libraryId: String = DataFiles.sourceId()) = ListeningEvent(SessionIdentity.liveKey(id),
         trackMeta(),
         recordedSpans(),
         aliases = hostAliases + setOfNotNull(hostId), approximate = approximate, libraryId = libraryId,
@@ -61,6 +60,7 @@ object LiveStore {
     private val sessionsByTrack = HashMap<String, MutableSet<String>>()
     private val openIds = LinkedHashSet<String>()
     private val rejectedIds = LinkedHashSet<String>()
+    private val unreadableIds = HashSet<String>()
     private val loadedTracks = HashSet<String>()
     private var allLoaded = false
     private var openLoaded = false
@@ -97,7 +97,13 @@ object LiveStore {
     private var replaceableSave = false
     /** Changes whenever the live input or its durable storage status changes. */
     private val mutationRevision = AtomicLong()
-    @Synchronized fun storageError(): String? = error
+    @Synchronized fun storageError(): String? = error ?: if (unreadableIds.isEmpty()) null
+        else "已跳过 ${unreadableIds.size} 条损坏的实时记录，原记录已保留"
+    @Synchronized internal fun exportWarning(): String? {
+        if (!allLoaded) records()
+        return if (!writable || unreadableIds.isNotEmpty()) storageError() else null
+    }
+
     @Synchronized fun revision(): Long = mutationRevision.get()
 
     @Synchronized internal fun canUseRollup(revision: Long): Boolean =
@@ -151,6 +157,12 @@ object LiveStore {
 
     fun load() = drainPending { loadLocked() }
 
+    /** Resolve the indexed unfinished rows before unload can cut off the first recovery read. */
+    internal fun loadForPlayback() = drainPending {
+        loadLocked()
+        loadOpenLocked()
+    }
+
     private fun loadLocked() {
         recordRevisionLocked(null)
         openedRevision = mutationRevision.get()
@@ -158,6 +170,7 @@ object LiveStore {
         sessionsByTrack.clear()
         openIds.clear()
         rejectedIds.clear()
+        unreadableIds.clear()
         loadedTracks.clear()
         allLoaded = false
         openLoaded = false
@@ -198,7 +211,7 @@ object LiveStore {
         val directory = loadedDirectory ?: return
         if (!writable || !Files.isRegularFile(LocalStatsDb.databasePath(directory))) return
         try {
-            for (row in LocalStatsDb.readLiveSessions(directory, selection, value)) {
+            for (row in LocalStatsDb.readLiveSessions(directory, selection, value, ::skipInvalidRowLocked)) {
                 if (row.session.id in sessions) continue
                 publishLocked(row)
                 if (row.repaired) pendingDirtyIds.add(row.session.id)
@@ -206,6 +219,17 @@ object LiveStore {
         } catch (failure: Exception) {
             readFailedLocked(failure)
         }
+    }
+
+    private fun skipInvalidRowLocked(id: String, seq: Int) {
+        if (!unreadableIds.add(id)) return
+        sessions.remove(id)?.let { sessionsByTrack[it.session.trackId]?.remove(id) }
+        pendingDirtyIds.remove(id)
+        openIds.remove(id)
+        rejectedIds.remove(id)
+        rollupReady = false
+        recordRevisionLocked(null)
+        PluginLog.error("skipping invalid live session at seq=$seq; original row preserved")
     }
 
     private fun readFailedLocked(failure: Exception) {
@@ -257,17 +281,7 @@ object LiveStore {
             require(num("duration") >= 0 && spans.all { it.durationMs > 0 })
             if (version == 2) require(spans.sumOf { it.durationMs } == num("duration"))
             if (version == 1 && num("duration") > 0) spans.add(ListeningSpan(num("startTime"), num("duration")))
-            // Repair intervals produced by older versions during wall-clock corrections.
-            // Preserve elapsed duration and recorded order; only the wall placement is approximate.
-            var repaired = false
-            for (index in 1 until spans.size) {
-                val previous = spans[index - 1]
-                val end = previous.startMs + previous.durationMs
-                if (spans[index].startMs < end) {
-                    spans[index] = spans[index].copy(startMs = end)
-                    repaired = true
-                }
-            }
+            val repaired = repairClockOverlaps(spans)
             val finalized = if (version == 1) true
                 else item["finalized"]?.jsonPrimitive?.booleanOrNull ?: true
             loaded[str("id")] = LiveSession(str("id"), str("trackId"), num("startTime"), num("duration"),
@@ -292,6 +306,9 @@ object LiveStore {
     fun requestSave() {
         enqueueSave(replaceable = true)
     }
+
+    /** Called after playback and session jobs stop producing updates. Failed writes requeue their rows. */
+    @Synchronized internal fun needsFinalSave(): Boolean = writable && pendingDirtyIds.isNotEmpty()
 
     /** Wait for any pending storage write and close the local SQLite database handle. */
     fun close() = drainPending {
@@ -370,6 +387,7 @@ object LiveStore {
 
     @Synchronized internal fun upsert(session: LiveSession, fingerprints: TrackFingerprintIndex.Snapshot?) {
         if (!allLoaded && session.id !in sessions) readRowsLocked(LiveRows.ById, session.id)
+        if (session.id in unreadableIds) return
         val row = sessions[session.id]
         val previous = row?.session
         val oldHostId = previous?.hostId
@@ -385,8 +403,8 @@ object LiveStore {
             }
             it.hostAliases += oldAliases
             it.rejectedHostIds = rejected
-            it.hostAliases = it.hostAliases.filterNot { alias -> rejectedHostAlias(alias, rejected) }.toSet()
-            if (it.hostId?.let { alias -> rejectedHostAlias(alias, rejected) } == true) it.hostId = null
+            it.hostAliases = it.hostAliases.filterNot { alias -> SessionIdentity.rejectedHostAlias(alias, rejected) }.toSet()
+            if (it.hostId?.let { alias -> SessionIdentity.rejectedHostAlias(alias, rejected) } == true) it.hostId = null
         }
         if (previous == updated) return
         val replacement = if (row == null) {
@@ -397,27 +415,6 @@ object LiveStore {
         publishLocked(replacement)
         pendingDirtyIds.add(updated.id)
         recordRevisionLocked(setOfNotNull(updated.trackId, previous?.trackId))
-    }
-
-    private fun hostRowId(alias: String): String? =
-        alias.takeIf { it.startsWith("host:") }?.split(':', limit = 3)?.getOrNull(2)
-
-    private fun rejectedHostAlias(alias: String, rejected: Set<String>): Boolean =
-        alias in rejected || hostRowId(alias)?.let { row -> rejected.any { hostRowId(it) == row } } == true
-
-    internal fun firstObserved(session: LiveSession) = session.recordedSpans().minOf { it.startMs }
-    private fun lastObserved(session: LiveSession) = session.recordedSpans().maxOf { it.startMs + it.durationMs }
-    private fun firstPosition(session: LiveSession) =
-        session.firstPositionMs ?: (firstObserved(session) - session.startTimeMs).coerceAtLeast(0)
-
-    /** A pause moves wall-clock origin estimates, but does not rewind the playback position. */
-    private fun continues(previous: LiveSession, next: LiveSession): Boolean {
-        if (!previous.finalized || previous.trackId != next.trackId ||
-            (previous.lifecycleId != null && previous.lifecycleId == next.lifecycleId)) return false
-        val gap = firstObserved(next) - lastObserved(previous)
-        val from = previous.lastPositionMs ?: (firstPosition(previous) + previous.durationMs)
-        val to = firstPosition(next)
-        return gap >= 0 && to > 250 && to >= from - 250 && to - from <= gap + 250
     }
 
     /**
@@ -486,71 +483,7 @@ object LiveStore {
             loadRejectedLocked()
             rejectedIds.map { sessions.getValue(it).session }
         }
-        return correctImportedEvents(events, records)
-    }
-
-    private fun correctImportedEvents(events: List<ListeningEvent>, records: List<LiveSession>): List<ListeningEvent> {
-        val repairs = records.filter { it.rejectedHostIds.isNotEmpty() }.associateBy { "live:${it.id}" }
-        if (repairs.isEmpty()) return events
-        return events.map { event ->
-            val keys = event.aliases + event.id
-            val rejected = keys.mapNotNull { repairs[it] }.flatMap { it.rejectedHostIds }.toSet()
-            if (rejected.isEmpty()) event else {
-                val accepted = keys.filterNot { rejectedHostAlias(it, rejected) }.toSet()
-                val id = event.id.takeIf { it in accepted } ?: accepted.first { it in repairs }
-                event.copy(id = id, aliases = accepted - id)
-            }
-        }
-    }
-
-    internal data class TrackMatchResult(
-        val liveEvents: List<ListeningEvent>,
-        val liveRevision: Long
-    )
-
-    /**
-     * Reconcile live sessions for a single track against that track's host rows, using the
-     * exact same matching and durable identity-repair rules as full [merge].
-     */
-    internal fun matchAndBuildTrackLiveEvents(
-        trackId: String,
-        hostListensForTrack: List<ListenEntry>,
-        source: String,
-        trackVisible: (TrackMeta) -> Boolean,
-        liveRevision: Long,
-        fingerprints: TrackFingerprintIndex.Snapshot? = null
-    ): TrackMatchResult {
-        val trackRecords = sessionsForTrack(trackId)
-        val orderedTrack = trackRecords.filter { it.durationMs > 0 && trackVisible(it.trackMeta()) }
-            .sortedBy { firstObserved(it) }
-        if (orderedTrack.isEmpty()) return TrackMatchResult(emptyList(), liveRevision)
-
-        val prefix = "host:$source:"
-        val sortedHost = hostListensForTrack.sortedBy { it.startTimeMs }
-        val hostRows = sortedHost.associateBy { it.id }
-        val nextHostStart = sortedHost.zipWithNext().associate { (a, b) -> a.id to b.startTimeMs }
-
-        // Only when multiple sessions for this track coexist with host rows does the global
-        // immediate predecessor matter for `continues(previous, session)`.
-        val previousBySessionId: Map<String, LiveSession?> = if (orderedTrack.size > 1 && sortedHost.isNotEmpty()) {
-            computeImmediatePredecessors(orderedTrack, trackVisible)
-        } else emptyMap()
-
-        val (repairs, changedInputs) = reconcileOrderedSessions(
-            ordered = orderedTrack,
-            prefix = prefix,
-            hostRows = hostRows,
-            byTrack = mapOf(trackId to sortedHost),
-            nextHostStart = nextHostStart,
-            previousFor = { index, session ->
-                if (orderedTrack.size > 1 && sortedHost.isNotEmpty()) previousBySessionId[session.id]
-                else orderedTrack.getOrNull(index - 1)
-            }
-        )
-        recordFingerprints(trackRecords, repairs, changedInputs, fingerprints)
-        val matchedRevision = publishRepairs(repairs, changedInputs, liveRevision)
-        val liveEvents = buildLiveEvents(orderedTrack, repairs, prefix, source)
-        return TrackMatchResult(liveEvents, matchedRevision)
+        return SessionIdentity.correctImportedEvents(events, records)
     }
 
     private fun computeImmediatePredecessors(
@@ -560,11 +493,11 @@ object LiveStore {
         // Only a preceding piece of the same track can continue an older playback.
         // Distinct plays (including those that restart at zero) need no global scan.
         val targetIds = orderedTrack.zipWithNext().mapNotNullTo(HashSet()) { (previous, next) ->
-            next.id.takeIf { continues(previous, next) }
+            next.id.takeIf { SessionIdentity.continues(previous, next) }
         }
         if (targetIds.isEmpty()) return emptyMap()
         val allVisible = records().filter { it.durationMs > 0 && trackVisible(it.trackMeta()) }
-            .sortedBy { firstObserved(it) }
+            .sortedBy { SessionIdentity.firstObserved(it) }
         val result = HashMap<String, LiveSession?>(targetIds.size)
         for (index in allVisible.indices) {
             val item = allVisible[index]
@@ -581,6 +514,18 @@ object LiveStore {
         trackVisible: (TrackMeta) -> Boolean = TrackVisibility.Snapshot()::isVisible
     ): StatsData = mergeWithRevision(host, importedEvents, trackVisible, revision()).data
 
+    /** Reconcile all readable sources without publishing view-dependent repairs or changing storage. */
+    internal fun eventsForBackup(data: StatsData, imported: List<ListeningEvent>, start: Long): List<ListeningEvent> {
+        val history = data.sourceHistory
+        val host = StatsData.empty().copy(
+            listens = history?.listens ?: data.listens,
+            tracks = history?.tracks ?: data.tracks,
+            statisticsStart = start
+        )
+        val extra = if (history == null) data.events + imported else imported
+        return mergeWithRevision(host, extra, { true }, revision(), forBackup = true).data.events
+    }
+
     internal data class MergeResult(val data: StatsData, val liveRevision: Long)
 
     internal fun mergeWithRevision(
@@ -590,31 +535,36 @@ object LiveStore {
         liveRevision: Long,
         zone: ZoneId = ZoneId.systemDefault(),
         bridge: TrackIdentityBridge? = null,
-        fingerprints: TrackFingerprintIndex.Snapshot? = null
+        fingerprints: TrackFingerprintIndex.Snapshot? = null,
+        forBackup: Boolean = false,
+        trackScope: String? = null
     ): MergeResult = PerformanceProbe.measure("LiveStore.merge") {
         val source = DataFiles.sourceId()
-        val visibleIds = host.tracks.filterValues(trackVisible).keys
         val missingTrackIds = mutableSetOf<String>()
-        val visibleHost = host.copy(
-            listens = host.listens.filter { it.trackId !in host.tracks || it.trackId in visibleIds },
-            tracks = host.tracks.filterKeys { it in visibleIds }
-        )
-        val prefix = "host:$source:"
-        val original = records()
+        val visibleHost = if (forBackup) host else {
+            val tracks = host.tracks.filterValues(trackVisible)
+            host.copy(
+                sourceHistory = HostHistory(host.listens, host.tracks),
+                listens = host.listens.filter { it.trackId !in host.tracks || it.trackId in tracks },
+                tracks = tracks
+            )
+        }
+        val prefix = SessionIdentity.hostPrefix(source)
+        val original = if (trackScope == null) records() else sessionsForTrack(trackScope)
         val ordered = original.filter { it.durationMs > 0 && trackVisible(it.trackMeta()) }
-            .sortedBy { firstObserved(it) }
+            .sortedBy { SessionIdentity.firstObserved(it) }
         val recovered = if (bridge == null) emptyList() else original.filter { record ->
             if (record.durationMs <= 0) return@filter false
             val track = record.trackMeta()
             !trackVisible(track) && bridge.resolve(source, track, record.audioFingerprint) != null
-        }.sortedBy(::firstObserved)
+        }.sortedBy(SessionIdentity::firstObserved)
         val hostEvents = PerformanceProbe.measure("LiveStore.buildHostEvents") {
             visibleHost.listens.map { listen ->
                 val track = visibleHost.tracks[listen.trackId] ?: run {
                     missingTrackIds.add(listen.trackId)
                     TrackMeta(listen.trackId, "未知歌曲", "", "", "", 0)
                 }
-                ListeningEvent("host:$source:${listen.id}", track,
+                ListeningEvent(prefix + listen.id, track,
                     listOf(ListeningSpan(listen.startTimeMs, listen.durationMs)),
                     approximate = true, libraryId = source)
             }
@@ -631,34 +581,43 @@ object LiveStore {
                 rows.zipWithNext().map { (a, b) -> a.id to b.startTimeMs }
             }.toMap()
         }
+        val predecessors = if (trackScope != null && ordered.size > 1 && hostRows.isNotEmpty()) {
+            computeImmediatePredecessors(ordered, trackVisible)
+        } else null
         val (repairs, changedInputs) = PerformanceProbe.measure("LiveStore.matchCandidates") {
-            reconcileOrderedSessions(
+            SessionIdentity.reconcileOrderedSessions(
                 ordered = ordered,
                 prefix = prefix,
                 hostRows = hostRows,
                 byTrack = byTrack,
                 nextHostStart = nextHostStart,
-                previousFor = { index, _ -> ordered.getOrNull(index - 1) }
+                previousFor = { index, session ->
+                    if (predecessors == null) ordered.getOrNull(index - 1) else predecessors[session.id]
+                }
             )
         }
         recordFingerprints(original, repairs, changedInputs, fingerprints)
-        val matchedRevision = publishRepairs(repairs, changedInputs, liveRevision)
+        val matchedRevision = if (forBackup) liveRevision else publishRepairs(repairs, changedInputs, liveRevision)
         val liveEvents = PerformanceProbe.measure("LiveStore.buildLiveEvents") {
-            buildLiveEvents(ordered, repairs, prefix, source)
+            SessionIdentity.buildLiveEvents(ordered, repairs, prefix, source)
         }
         val recoveredEvents = if (recovered.isEmpty()) emptyList() else {
             // Reconcile retained history against the original host rows for this view only.
-            val (matched) = reconcileOrderedSessions(recovered, prefix, hostRows, byTrack, nextHostStart) { index, _ ->
+            val (matched) = SessionIdentity.reconcileOrderedSessions(recovered, prefix, hostRows, byTrack, nextHostStart) { index, _ ->
                 recovered.getOrNull(index - 1)
             }
-            buildLiveEvents(recovered, matched, prefix, source)
+            SessionIdentity.buildLiveEvents(recovered, matched, prefix, source)
         }
-        val corrected = correctImportedEvents(importedEvents,
-            if (repairs.isEmpty()) original else original.map { repairs[it.id] ?: it }).filter {
+        val corrected = SessionIdentity.correctImportedEvents(importedEvents, original, repairs).filter {
             trackVisible(it.track) || bridge?.resolve(it.libraryId, it.track, it.audioFingerprint) != null
         }
         val data = ListeningEvents.aggregate(visibleHost.copy(missingHostTrackIds = missingTrackIds),
-            hostEvents + liveEvents + recoveredEvents + corrected, zone, bridge)
+            buildList(hostEvents.size + liveEvents.size + recoveredEvents.size + corrected.size) {
+                addAll(hostEvents)
+                addAll(liveEvents)
+                addAll(recoveredEvents)
+                addAll(corrected)
+            }, zone, bridge, eventsOnly = forBackup)
         MergeResult(data, matchedRevision)
     }
 
@@ -680,70 +639,6 @@ object LiveStore {
             if (record === original) changedInputs.add(original)
             repairs[record.id] = record.copy(audioFingerprint = digest)
         }
-    }
-
-    private fun reconcileOrderedSessions(
-        ordered: List<LiveSession>,
-        prefix: String,
-        hostRows: Map<String, ListenEntry>,
-        byTrack: Map<String, List<ListenEntry>>,
-        nextHostStart: Map<String, Long>,
-        previousFor: (Int, LiveSession) -> LiveSession?
-    ): Pair<MutableMap<String, LiveSession>, MutableList<LiveSession>> {
-        val assigned = mutableMapOf<String, MutableList<LiveSession>>()
-        val repairs = mutableMapOf<String, LiveSession>()
-        val changedInputs = mutableListOf<LiveSession>()
-        ordered.forEachIndexed { index, session ->
-            val observed = session.recordedSpans()
-            val first = firstObserved(session)
-            val previous = previousFor(index, session)
-            val candidate = byTrack[session.trackId].orEmpty().filter { listen ->
-                if (listen.trackId != session.trackId || listen.startTimeMs > first + 250) return@filter false
-                val members = assigned["$prefix${listen.id}"].orEmpty()
-                val disjoint = members.all { other ->
-                    other.recordedSpans().none { a -> observed.any { b ->
-                        a.startMs < b.startMs + b.durationMs && b.startMs < a.startMs + a.durationMs
-                    } }
-                }
-                val continuation = previous != null && previous in members && continues(previous, session)
-                val sameOrigin = members.isNotEmpty() && members.all { other ->
-                    (session.lifecycleId == null || session.lifecycleId != other.lifecycleId) &&
-                        abs(other.startTimeMs - session.startTimeMs) <= 250
-                }
-                // A recent completed host row cannot own a new observation occurring after
-                // its recorded interval. Empty assignments are not proof of a shared play.
-                val origin = session.observedOriginMs ?: session.startTimeMs
-                val root = members.isEmpty() && abs(listen.startTimeMs - origin) <= 10_000 &&
-                    (first < listen.startTimeMs + listen.durationMs ||
-                        abs(listen.startTimeMs - origin) <= 250)
-                val laterPlay = nextHostStart[listen.id]?.let { next ->
-                    next > listen.startTimeMs && next <= first && next <= origin + 250
-                } == true
-                disjoint && !laterPlay && (root || sameOrigin || continuation)
-            }.minByOrNull { abs(it.startTimeMs - session.startTimeMs) }
-            val oldId = session.hostId
-            val newId = candidate?.let { "$prefix${it.id}" }
-                ?: oldId?.takeUnless { old -> old.startsWith(prefix) && old.removePrefix(prefix) in hostRows }
-            val resolved = if (oldId != newId) session.copy().also { updated ->
-                if (oldId != null && hostRowId(oldId) != newId?.let { hostRowId(it) }) {
-                    updated.rejectedHostIds += updated.hostAliases.filter { hostRowId(it) == hostRowId(oldId) } + oldId
-                    updated.hostAliases = updated.hostAliases.filterNot {
-                        rejectedHostAlias(it, updated.rejectedHostIds)
-                    }.toSet()
-                } else if (oldId != null) updated.hostAliases += oldId // source identity migration
-                updated.hostId = newId
-                // A row with newly confirmed evidence is no longer rejected.
-                if (newId != null) updated.rejectedHostIds = updated.rejectedHostIds.filterNot {
-                    hostRowId(it) == hostRowId(newId)
-                }.toSet()
-                repairs[updated.id] = updated
-                changedInputs.add(session)
-            } else session
-            resolved.hostId?.takeIf { it.startsWith(prefix) }?.let {
-                assigned.getOrPut(it) { mutableListOf() }.add(session)
-            }
-        }
-        return repairs to changedInputs
     }
 
     private fun publishRepairs(
@@ -778,24 +673,4 @@ object LiveStore {
         write?.get()
         return matchedRevision
     }
-
-    private fun buildLiveEvents(
-        ordered: List<LiveSession>,
-        repairs: Map<String, LiveSession>,
-        prefix: String,
-        source: String
-    ): List<ListeningEvent> =
-        ordered.map { repairs[it.id] ?: it }
-            .groupBy { it.hostId?.takeIf { id -> id.startsWith(prefix) } ?: "live:${it.id}" }
-            .values.map { pieces ->
-                val events = pieces.map { it.event(source) }
-                val first = events.first()
-                first.copy(
-                    track = events.fold(first.track) { known, piece -> ListeningEvents.mergeTrack(known, piece.track) },
-                    spans = ListeningEvents.unionSpans(events.flatMap { it.spans }),
-                    aliases = events.flatMap { it.aliases + it.id }.toSet() - first.id,
-                    approximate = events.any { it.approximate },
-                    audioFingerprint = events.mapNotNull { it.audioFingerprint }.distinct().singleOrNull()
-                )
-            }
 }

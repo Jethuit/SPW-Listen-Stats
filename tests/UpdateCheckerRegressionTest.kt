@@ -1,4 +1,7 @@
 import com.jethuit.spw.listenstats.updates.*
+import com.jethuit.spw.listenstats.PluginState
+import com.jethuit.spw.listenstats.data.DataFiles
+import com.jethuit.spw.listenstats.data.LocalStatsDb
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -71,6 +74,16 @@ fun main(args: Array<String>) = runBlocking {
     migrated.check(manual = false)
     check(calls == 5 && migrated.notice.releaseVersion == "0.3.5")
     println("PASS manual checks, disabled reminders, daily cadence, persistence and one reminder per version")
+
+    PluginState.pluginPath = root.resolve("workshop/plugins/listenstats").toString()
+    val dir = Files.createDirectories(DataFiles.directory())
+    val legacy = Files.copy(file, dir.resolve("update-check.json"))
+    val databaseChecker = UpdateChecker("0.3.5-dev.3", null, { true }, clock = { now },
+        fetch = { error("a migrated attempt should defer automatic checks") })
+    check(Files.notExists(legacy) && databaseChecker.notice.checkedAt == now)
+    databaseChecker.check(manual = false)
+    check(LocalStatsDb.readMeta(dir, "update_check") == Files.readString(file))
+    LocalStatsDb.close()
 
     var failures = 0
     val failed = UpdateChecker("0.3.4", root.resolve("failure.json"), { true },

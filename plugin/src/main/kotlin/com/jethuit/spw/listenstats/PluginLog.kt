@@ -1,25 +1,39 @@
 package com.jethuit.spw.listenstats
 
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.time.Instant
 
 /** Small file logger because the packaged SPW launcher has no visible console. */
 object PluginLog {
     private const val MAX_LOG_BYTES = 1L * 1024L * 1024L
     private const val ROTATED_LOGS = 3
-    private fun logFile(): File {
-        val candidates = ArrayList<File>()
-        runCatching { com.jethuit.spw.listenstats.data.DataFiles.directory().toFile() }
-            .getOrNull()?.let { candidates.add(it) }
-        candidates.add(File(System.getProperty("java.io.tmpdir"), "spw-listen-stats"))
-        var directory: File? = null
-        for (candidate in candidates) {
-            if (candidate.isDirectory || candidate.mkdirs()) {
-                directory = candidate
-                break
-            }
+    private var migratedDirectory: File? = null
+
+    private fun moveLegacyLogs(directory: File) {
+        if (migratedDirectory == directory) return
+        for (index in 0..ROTATED_LOGS) {
+            val name = if (index == 0) "status.log" else "status.log.$index"
+            val old = directory.parentFile.resolve(name).toPath()
+            if (!Files.isRegularFile(old, NOFOLLOW_LINKS)) continue
+            runCatching { Files.move(old, directory.resolve(name).toPath()) }
+                .onFailure { println("[ListenStats] WARN retained previous $name") }
         }
-        return File(directory ?: File(System.getProperty("java.io.tmpdir")), "status.log")
+        migratedDirectory = directory
+    }
+
+    private fun logFile(): File {
+        runCatching { com.jethuit.spw.listenstats.data.DataFiles.directory().toFile() }
+            .getOrNull()?.resolve("logs")?.let { logs ->
+                if (logs.isDirectory || logs.mkdirs()) {
+                    moveLegacyLogs(logs)
+                    return logs.resolve("status.log")
+                }
+            }
+        val temp = File(System.getProperty("java.io.tmpdir"))
+        val fallback = temp.resolve("spw-listen-stats")
+        return File(if (fallback.isDirectory || fallback.mkdirs()) fallback else temp, "status.log")
     }
 
     fun info(message: String) {

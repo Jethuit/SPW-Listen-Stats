@@ -8,6 +8,7 @@ import com.jethuit.spw.listenstats.data.RankingMode
 import com.xuncorp.spw.workshop.api.UnstableSpwWorkshopApi
 import com.xuncorp.spw.workshop.api.WorkshopApi
 import com.xuncorp.spw.workshop.api.config.ConfigHelper
+import java.nio.file.Path
 import java.time.LocalDate
 
 data class DisplayPreferences(
@@ -70,6 +71,25 @@ object Prefs {
             helper?.get(key, fallback) ?: fallback
         } catch (failure: Throwable) {
             fallback
+        }
+    }
+
+    /** Keep the recovery copy in the same host-managed configuration as user preferences. */
+    @Synchronized
+    internal fun sourceIdBackup(directory: Path, save: String? = null): String? {
+        val config = helper ?: return null
+        val key = "sourceIdBackup"
+        return try {
+            if (config.getConfigPath().toAbsolutePath().normalize() != directory.resolve("config.json")) return null
+            if (!config.reload()) return null
+            if (save != null && config.get(key, "") != save) {
+                config.set(key, save)
+                check(config.save() && config.reload()) { "无法保存或重新读取来源身份副本" }
+            }
+            config.get(key, "")
+        } catch (failure: Exception) {
+            PluginLog.error("source identity backup unavailable", failure)
+            null
         }
     }
 

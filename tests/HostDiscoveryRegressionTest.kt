@@ -326,7 +326,7 @@ private fun checkTargetCache(bridge: HostUiBridge) {
     val readyBeforeWrite = AtomicInteger()
     val closeAfterWrite = AtomicInteger()
     val failingCache = object : HostTargetCache(file, "write-failure") {
-        override fun prepare(identity: Identity, targets: HostUiTargets): Path = throw java.io.IOException("simulated cache write failure")
+        override fun prepare(identity: Identity, targets: HostUiTargets): String = throw java.io.IOException("simulated cache write failure")
     }
     val writeFailureSession = HostUiIntegration(source = { host }, loader = bridge.javaClass.classLoader,
         cache = failingCache, discover = { _, _ -> bridge }, install = { AutoCloseable { closeAfterWrite.incrementAndGet() } },
@@ -343,7 +343,7 @@ private fun checkTargetCache(bridge: HostUiBridge) {
     val releaseWrite = CountDownLatch(1)
     lateinit var writer: Thread
     val delayed = object : HostTargetCache(file, "old-writer") {
-        override fun prepare(identity: Identity, targets: HostUiTargets): Path {
+        override fun prepare(identity: Identity, targets: HostUiTargets): String {
             val temporary = super.prepare(identity, targets)
             writer = Thread.currentThread(); writing.countDown()
             while (releaseWrite.count > 0) try { releaseWrite.await() } catch (_: InterruptedException) { }

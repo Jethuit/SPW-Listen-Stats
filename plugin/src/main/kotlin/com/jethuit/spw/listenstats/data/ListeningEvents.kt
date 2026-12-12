@@ -6,6 +6,20 @@ import java.time.ZoneId
 /** Wall-clock intervals actually observed while playing; pauses never fill the gaps. */
 data class ListeningSpan(val startMs: Long, val durationMs: Long)
 
+/** Early recorders preserved elapsed time across backwards wall-clock jumps. */
+internal fun repairClockOverlaps(spans: MutableList<ListeningSpan>): Boolean {
+    var repaired = false
+    for (index in 1 until spans.size) {
+        val previous = spans[index - 1]
+        val end = previous.startMs + previous.durationMs
+        if (spans[index].startMs < end) {
+            spans[index] = spans[index].copy(startMs = end)
+            repaired = true
+        }
+    }
+    return repaired
+}
+
 data class ListeningEvent(
     val id: String,
     val track: TrackMeta,
@@ -113,10 +127,10 @@ object ListeningEvents {
             val allKeys = candidates.flatMap { it.aliases + it.id }.toSet()
             // A verified local host alias can reconnect a backup made before identity repair.
             val identity = candidates.firstOrNull {
-                it.libraryId == localLibrary && (it.id.startsWith("host:$localLibrary:") ||
-                    it.aliases.any { alias -> alias.startsWith("host:$localLibrary:") })
+                it.libraryId == localLibrary && (it.id.startsWith(SessionIdentity.hostPrefix(localLibrary)) ||
+                    it.aliases.any { alias -> alias.startsWith(SessionIdentity.hostPrefix(localLibrary)) })
             } ?: chosen
-            val metadata = candidates.filter { it.track.id == identity.track.id }.map { it.track }
+            val metadata = candidates.filter { it.libraryId == identity.libraryId && it.track.id == identity.track.id }.map { it.track }
                 .reduce(::mergeTrack)
             val fingerprint = candidates.asSequence().filter {
                 it.libraryId == identity.libraryId && it.track.id == identity.track.id
@@ -139,11 +153,13 @@ object ListeningEvents {
         aggregate(base, input, zone, null)
 
     internal fun aggregate(
-        base: StatsData, input: List<ListeningEvent>, zone: ZoneId, bridge: TrackIdentityBridge?
-    ): StatsData = PerformanceProbe.measure("ListeningEvents.aggregate") { aggregateInternal(base, input, zone, bridge) }
+        base: StatsData, input: List<ListeningEvent>, zone: ZoneId, bridge: TrackIdentityBridge?,
+        eventsOnly: Boolean = false
+    ): StatsData = PerformanceProbe.measure("ListeningEvents.aggregate") { aggregateInternal(base, input, zone, bridge, eventsOnly) }
 
     private fun aggregateInternal(
-        base: StatsData, input: List<ListeningEvent>, zone: ZoneId, bridge: TrackIdentityBridge?
+        base: StatsData, input: List<ListeningEvent>, zone: ZoneId, bridge: TrackIdentityBridge?,
+        eventsOnly: Boolean = false
     ): StatsData {
         val daily = linkedMapOf<LocalDate, Long>()
         val hourly = linkedMapOf<LocalDate, LongArray>()
@@ -180,6 +196,7 @@ object ListeningEvents {
                 if (event.track == eventTrack) event else event.copy(track = eventTrack)
             }
         } }
+        if (eventsOnly) return base.copy(events = events)
         for ((id, pair) in bridgedTracks) {
             val (current, historical) = pair
             val preferred = tracks[id]?.let { mergeTrack(current, it) } ?: current

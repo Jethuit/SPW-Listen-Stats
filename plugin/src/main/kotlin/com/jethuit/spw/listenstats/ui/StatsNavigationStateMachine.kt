@@ -26,6 +26,8 @@ internal object StatsNavigationStateMachine {
         val motionTicket: Long = 0L,
         val navigationTicket: Long = 0L
     ) {
+        fun stopped(): State = copy(page = Page.Hidden, opening = null, motionTicket = motionTicket + 1)
+
         val visible: Boolean get() = page != Page.Hidden
         val closing: Boolean get() = page == Page.ExitingBack || page is Page.ExitingCover
         val canRequestOpen: Boolean get() = !visible || closing
@@ -43,7 +45,6 @@ internal object StatsNavigationStateMachine {
         data class Back(val animate: Boolean) : Event
         data class HostNavigated(val animate: Boolean, val nativeTransition: Boolean, val preserveForward: Boolean) : Event
         data class SpringFinished(val ticket: Long, val exiting: Boolean) : Event
-        data object Stop : Event
     }
 
     enum class ForwardHistory { Preserve, Clear, Remember }
@@ -72,7 +73,6 @@ internal object StatsNavigationStateMachine {
         is Event.Back -> back(state, event.animate)
         is Event.HostNavigated -> navigate(state, event)
         is Event.SpringFinished -> Transition(springFinished(state, event))
-        Event.Stop -> Transition(state.cancelOpen().moveTo(Page.Hidden), ForwardHistory.Clear)
     }
 
     private fun show(state: State): Transition =

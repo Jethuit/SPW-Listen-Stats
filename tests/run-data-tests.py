@@ -11,7 +11,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 suite = sys.argv[1] if len(sys.argv) > 1 else 'data'
-assert suite in ('data', 'ui', 'cover', 'navigation', 'integrity', 'ranking', 'heatmap', 'format', 'astra', 'review', 'details', 'host', 'cache', 'bench', 'analysis', 'shapes', 'clean', 'memory', 'save', 'updates', 'phase1', 'fingerprint'), 'unknown regression suite'
+assert suite in ('data', 'ui', 'cover', 'navigation', 'integrity', 'ranking', 'heatmap', 'format', 'astra', 'review', 'details', 'host', 'cache', 'bench', 'analysis', 'shapes', 'clean', 'memory', 'save', 'updates', 'phase1', 'fingerprint', 'lifecycle', 'archive'), 'unknown regression suite'
 test_name = {'data': 'DataRegressionTest', 'ui': 'UiRegressionTest', 'cover': 'CoverRegressionTest',
              'navigation': 'NavigationRegressionTest', 'integrity': 'DataIntegrityRegressionTest',
              'ranking': 'RankingRegressionTest', 'heatmap': 'HeatmapScaleRegressionTest',
@@ -21,8 +21,9 @@ test_name = {'data': 'DataRegressionTest', 'ui': 'UiRegressionTest', 'cover': 'C
              'bench': 'StatsStorePerformanceBenchmark', 'analysis': 'StatsStorePerformanceAnalysis',
              'shapes': 'StatsMergeShapeAnalysis', 'clean': 'StatsStoreCleanBenchmark',
              'memory': 'HostDatabaseMemoryAnalysis', 'save': 'LiveStoreSaveAnalysis',
+             'archive': 'HistoryArchiveRegressionTest',
              'updates': 'UpdateCheckerRegressionTest', 'phase1': 'Phase1StorageRegressionTest',
-             'fingerprint': 'AudioFingerprintTest'}[suite]
+             'fingerprint': 'AudioFingerprintTest', 'lifecycle': 'LifecycleStorageRegressionTest'}[suite]
 spec = importlib.util.spec_from_file_location('builder', ROOT / 'tools/build_plugin.py')
 builder = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(builder)

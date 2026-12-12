@@ -112,6 +112,20 @@
           "summary": "恢复到上次导入备份前的统计，保留本机新听的记录。",
           "arrow_type": "none",
           "on_click": "com.jethuit.spw.listenstats.MainPlugin.undoLastImport"
+        },
+        {
+          "type": "button",
+          "title": "归档旧数据",
+          "summary": "将已迁移的旧记录和升级前的数据库副本移到自选文件夹。保留当前统计和设置。",
+          "arrow_type": "none",
+          "on_click": "com.jethuit.spw.listenstats.MainPlugin.archiveOldData"
+        },
+        {
+          "type": "button",
+          "title": "归档旧安装包",
+          "summary": "仅整理 SPW 更新目录中本插件的旧安装包。归档后可能影响旧版本回滚。",
+          "arrow_type": "none",
+          "on_click": "com.jethuit.spw.listenstats.MainPlugin.archiveOldPackages"
         }
       ]
     },

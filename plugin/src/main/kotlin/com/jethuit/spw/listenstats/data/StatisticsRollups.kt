@@ -34,7 +34,7 @@ internal object StatisticsRollups {
     ) {
         // Bump the format when canonical statistics or the event layout changes.
         val identity: String
-            get() = listOf("3", hostDigest, epoch, sourceId, zone, statisticsStart.toString(),
+            get() = listOf("4", hostDigest, epoch, sourceId, zone, statisticsStart.toString(),
                 fingerprintToken.orEmpty()).joinToString("|")
     }
 
@@ -58,11 +58,12 @@ internal object StatisticsRollups {
             }
             return base.copy(
                 listens = listens,
+                sourceHistory = HostHistory(base.listens, base.tracks),
                 tracks = tracks,
                 dailyMillis = hours.mapValues { it.value.sum() },
                 hourlyMillis = hours,
                 playCounts = playCounts,
-                events = StoredEvents(eventCount, encodedEvents),
+                events = StoredEvents(eventCount, encodedEvents, base),
                 missingHostTrackIds = base.listens.asSequence().map { it.trackId }.filter { it !in base.tracks }.toSet() -
                     bridgedTrackIds.values.toSet(),
                 trackDurations = trackDurations,
@@ -109,7 +110,7 @@ internal object StatisticsRollups {
         fingerprintFiles: Map<String, TrackFingerprintIndex.FileStamp?> = emptyMap()
     ): Snapshot =
         Snapshot(visibility.checkedPaths(), data.tracks, data.playCounts, data.trackDurations,
-            data.hourlyMillis, data.events.size, encodeEvents(data.events), data.bridgedTrackIds, fingerprintFiles)
+            data.hourlyMillis, data.events.size, encodeEvents(data), data.bridgedTrackIds, fingerprintFiles)
 
     fun read(connection: Connection, key: Key): Snapshot? {
         val (inputs, eventCount, encodedEvents) = connection.prepareStatement(
@@ -222,23 +223,36 @@ internal object StatisticsRollups {
 
     private fun digest(bytes: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(bytes)
 
-    // Keep the exact event snapshot for details and export. It can be decoded
-    // after the database cache row has been replaced by another refresh.
-    private class StoredEvents(override val size: Int, bytes: ByteArray) : AbstractList<ListeningEvent>() {
+    // A host reference is valid only with the exact ordered host digest in Key. All
+    // exceptions are self-contained so a later undo cannot change an open detail view.
+    private class StoredEvents(
+        override val size: Int, bytes: ByteArray, base: StatsData
+    ) : AbstractList<ListeningEvent>() {
         private val decoded by lazy {
             DataInputStream(GZIPInputStream(ByteArrayInputStream(bytes))).use { input ->
+                val source = input.text()
+                val tracks = ArrayList<TrackMeta>()
                 List(size) {
-                    val id = input.text()
-                    val library = input.text()
-                    val track = TrackMeta(input.text(), input.text(), input.text(), input.text(),
-                        input.text(), input.readLong(), input.text())
-                    val approximate = input.readBoolean()
-                    val aliases = List(input.readInt()) { input.text() }.toSet()
-                    val spans = input.spans()
-                    val precise = if (input.readBoolean()) input.spans() else null
-                    val fingerprint = if (input.readBoolean()) input.text() else null
-                    ListeningEvent(id, track, spans, aliases, approximate, library, precise,
-                        audioFingerprint = fingerprint)
+                    val hostIndex = input.readInt()
+                    if (hostIndex >= 0) {
+                        val row = base.listens[hostIndex]
+                        ListeningEvent(SessionIdentity.hostPrefix(source) + row.id, base.tracks.getValue(row.trackId),
+                            listOf(ListeningSpan(row.startTimeMs, row.durationMs)), approximate = true, libraryId = source)
+                    } else {
+                        val id = input.text()
+                        val library = input.text()
+                        val trackIndex = input.readInt()
+                        if (trackIndex == tracks.size) {
+                            tracks.add(TrackMeta(input.text(), input.text(), input.text(), input.text(),
+                                input.text(), input.readLong(), input.text()))
+                        }
+                        val approximate = input.readBoolean()
+                        val aliases = List(input.readInt()) { input.text() }.toSet()
+                        val spans = input.spans()
+                        val precise = if (input.readBoolean()) input.spans() else null
+                        val fingerprint = if (input.readBoolean()) input.text() else null
+                        ListeningEvent(id, tracks[trackIndex], spans, aliases, approximate, library, precise, fingerprint)
+                    }
                 }
             }
         }
@@ -247,20 +261,47 @@ internal object StatisticsRollups {
         override fun iterator(): Iterator<ListeningEvent> = decoded.iterator()
     }
 
-    private fun encodeEvents(events: List<ListeningEvent>): ByteArray {
+    private fun encodeEvents(data: StatsData): ByteArray {
+        val history = data.sourceHistory
+        val source = if (history == null) "" else DataFiles.sourceId()
+        val prefix = SessionIdentity.hostPrefix(source)
+        val hostRows = history?.listens.orEmpty()
+        val indexes = HashMap<String, Int>()
+        hostRows.forEachIndexed { index, row -> indexes[row.id] = index }
+        val tracks = HashMap<TrackMeta, Int>()
         val bytes = ByteArrayOutputStream()
         DataOutputStream(GZIPOutputStream(bytes)).use { output ->
-            events.forEach { event ->
+            output.text(source)
+            for (event in data.events) {
                 val track = event.track
+                if (event.libraryId == source && event.approximate && event.id.startsWith(prefix) &&
+                    event.aliases.isEmpty() && event.preciseSpans == null && event.audioFingerprint == null &&
+                    track == history?.tracks?.get(track.id)) {
+                    val index = indexes[event.id.removePrefix(prefix)]
+                    val span = event.spans.singleOrNull()
+                    if (index != null && span != null) {
+                        val row = hostRows[index]
+                        if (row.trackId == track.id && row.startTimeMs == span.startMs && row.durationMs == span.durationMs) {
+                            output.writeInt(index)
+                            continue
+                        }
+                    }
+                }
+                output.writeInt(-1)
                 output.text(event.id)
                 output.text(event.libraryId)
-                output.text(track.id)
-                output.text(track.title)
-                output.text(track.artist)
-                output.text(track.album)
-                output.text(track.albumArtist)
-                output.writeLong(track.durationMs)
-                output.text(track.path)
+                val known = tracks[track]
+                output.writeInt(known ?: tracks.size)
+                if (known == null) {
+                    tracks[track] = tracks.size
+                    output.text(track.id)
+                    output.text(track.title)
+                    output.text(track.artist)
+                    output.text(track.album)
+                    output.text(track.albumArtist)
+                    output.writeLong(track.durationMs)
+                    output.text(track.path)
+                }
                 output.writeBoolean(event.approximate)
                 output.writeInt(event.aliases.size)
                 event.aliases.forEach { output.text(it) }

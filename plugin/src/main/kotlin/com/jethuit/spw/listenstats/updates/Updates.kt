@@ -4,7 +4,6 @@ import com.jethuit.spw.listenstats.PluginLog
 import com.jethuit.spw.listenstats.PluginSession
 import com.jethuit.spw.listenstats.PluginState
 import com.jethuit.spw.listenstats.Prefs
-import com.jethuit.spw.listenstats.data.DataFiles
 import com.xuncorp.spw.workshop.api.WorkshopApi
 import javax.swing.SwingUtilities
 import kotlinx.coroutines.*
@@ -20,9 +19,8 @@ internal class UpdatesSession(private val scope: CoroutineScope) {
     fun start() {
         check(ready == null)
         val version = PluginState.pluginVersion
-        val path = DataFiles.directory().resolve("update-check.json")
         val checker = scope.async(Dispatchers.IO) {
-            UpdateChecker(version, path,
+            UpdateChecker(version, stateFile = null,
                 enabled = { (Prefs.microsoftStoreEdition() == true).also { remindersEnabled = it } },
                 changed = { if (scope.isActive) status.value = it },
                 notify = { release -> SwingUtilities.invokeLater {

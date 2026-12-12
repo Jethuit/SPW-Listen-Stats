@@ -9,6 +9,7 @@ import com.jethuit.spw.listenstats.data.LiveStore
 import com.jethuit.spw.listenstats.data.ListeningEvent
 import com.jethuit.spw.listenstats.data.ListeningSpan
 import com.jethuit.spw.listenstats.data.StatsStore
+import com.jethuit.spw.listenstats.data.StatisticsStart
 import com.jethuit.spw.listenstats.data.TrackMeta
 import com.xuncorp.spw.workshop.api.WorkshopApi
 import java.lang.reflect.Proxy
@@ -207,9 +208,39 @@ fun main(args: Array<String>) {
         val restoredOutput = root.resolve("restored-backup.json")
         BackupService.exportFile(restoredOutput, restored)
         val restoredBackup = BackupCodec.read(restoredOutput)
-        check(restoredBackup.events.map { it.id }.toSet() == restored.events.map { it.id }.toSet())
+        check(restoredBackup.events.map { it.id }.toSet() == restored.events.map { it.id }.toSet() + "live:live-session")
         StatsStore.initialize(pluginPath.toString())
         check(StatsStore.load().dailyMillis == restored.dailyMillis)
+
+        val boundaryFile = importedFile.resolveSibling("statistics-start.txt")
+        check(StatisticsStart.inspect() == null)
+        Files.writeString(boundaryFile, cutoff.toString())
+        check(StatisticsStart.read() == cutoff && Files.notExists(boundaryFile))
+        com.jethuit.spw.listenstats.data.LocalStatsDb.close()
+        check(StatisticsStart.read() == cutoff)
+        session.restore(cutoff)
+        for (bytes in listOf(byteArrayOf(), "0".toByteArray(), byteArrayOf(0xff.toByte()))) {
+            Files.write(boundaryFile, bytes)
+            val damaged = StatisticsStart.inspect()
+            check(damaged is StatisticsStart.Boundary.Damaged)
+            StatsStore.initialize(pluginPath.toString())
+            check(session.load().data.error?.contains("恢复全部统计") == true)
+            check(Files.readAllBytes(boundaryFile).contentEquals(bytes))
+            session.restore(damaged)
+            val recovered = session.load(reuse = true).data
+            check(recovered.error == null && recovered.events == restored.events)
+        }
+        Files.write(boundaryFile, byteArrayOf(0xff.toByte()))
+        val pending = checkNotNull(StatisticsStart.inspect())
+        Files.write(boundaryFile, byteArrayOf(0xfe.toByte()))
+        check(runCatching { session.restore(pending) }.exceptionOrNull() is IllegalStateException)
+        check(Files.readAllBytes(boundaryFile).contentEquals(byteArrayOf(0xfe.toByte())))
+        session.reset(newerCutoff)
+        check(runCatching { session.restore(pending) }.exceptionOrNull() is IllegalStateException)
+        check(StatisticsStart.read() == newerCutoff)
+        session.restore(newerCutoff)
+        check(StatisticsStart.inspect() == null)
+        check(Files.readString(importedFile) == savedImport && Files.readString(output) == priorExport)
     }
     println("PASS merged snapshots invalidate on live, backup, host, reset, and restore changes")
 }

@@ -548,7 +548,7 @@ private fun checkNavigationStateMachine() {
         }
 
         expect(Event.Show, shown, ForwardHistory.Clear)
-        expect(Event.Stop, hidden, ForwardHistory.Clear)
+        check(state.stopped() == hidden)
         expect(Event.NavigatorChanged, canceled, ForwardHistory.Clear)
         expect(Event.CancelOpen, canceled)
         for (isForward in listOf(false, true)) {

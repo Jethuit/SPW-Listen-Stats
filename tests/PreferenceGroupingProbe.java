@@ -16,9 +16,9 @@ public final class PreferenceGroupingProbe {
             Modifier.isStatic(m.getModifiers()) && m.getReturnType() == List.class &&
             Arrays.equals(m.getParameterTypes(), new Class<?>[]{String.class})).findFirst().orElseThrow();
         List<?> groups = (List<?>) parse.invoke(null, Files.readString(Path.of(args[1])));
-        List<String> titles = List.of("常规", "显示", "动画", "更新与诊断");
-        List<Integer> sizes = List.of(3, 5, 2, 2);
-        List<Integer> savedSettings = List.of(2, 5, 2, 1);
+        List<String> titles = List.of("常规", "显示", "动画", "统计数据", "更新与诊断");
+        List<Integer> sizes = List.of(3, 5, 2, 5, 2);
+        List<Integer> savedSettings = List.of(2, 5, 2, 0, 1);
         if (groups.size() != titles.size()) throw new AssertionError("Host lost settings groups: " + groups.size());
         int total = 0;
         for (int i = 0; i < groups.size(); i++) {
@@ -35,7 +35,7 @@ public final class PreferenceGroupingProbe {
                 throw new AssertionError("Saved settings no longer use the shared config file");
             total += items.size();
         }
-        System.out.println("PASS installed host parsed four ordered groups, " + total +
+        System.out.println("PASS installed host parsed five ordered groups, " + total +
             " preferences and 10 saved settings sharing config.json");
     }
 

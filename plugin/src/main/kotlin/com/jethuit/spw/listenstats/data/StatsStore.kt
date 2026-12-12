@@ -27,7 +27,7 @@ object StatsStore {
      */
     private class TrackIndex(
         val hostListensByTrack: Map<String, List<ListenEntry>>,
-        val eventsByTrack: HashMap<String, List<ListeningEvent>>,
+        val eventsByTrack: Map<String, List<ListeningEvent>>,
         val importedByTrack: Map<String, List<ListeningEvent>>,
         val importedAliasToTrack: Map<String, String>,
         val hasImportedCrossTrackAliases: Boolean
@@ -47,12 +47,14 @@ object StatsStore {
         val data: StatsData,
         val fingerprintFiles: Map<String, TrackFingerprintIndex.FileStamp?>,
         val awaitingFingerprintSample: Boolean = false,
+        val importWarning: String? = null,
         val bridgedTargets: Set<String> = preLegacyData.bridgedTrackIds.values.toSet(),
         var trackIndex: TrackIndex? = null
     )
 
     fun initialize(pluginPath: String?) {
         val databasePath = resolveDatabasePath(pluginPath)
+        BackupService.releaseSnapshot()
         current = SessionCache(pluginPath, databasePath)
         PluginLog.info("listening database path: $databasePath")
     }
@@ -181,8 +183,8 @@ object StatsStore {
             val stableEvidence = evidence?.stable != false
             val awaitingSample = evidence?.awaitingSample == true
             val result = publishFullMerge(session, host, backupRevision, mergedLiveRevision, zone, sourceId,
-                visibility, fingerprints, preLegacy, legacy, checkedFiles, awaitingSample, stableEvidence)
-            if (current === session && rollupKey != null && result.error == null && stableEvidence && !awaitingSample) {
+                visibility, fingerprints, preLegacy, legacy, checkedFiles, awaitingSample, stableEvidence, bundle.importWarning)
+            if (current === session && rollupKey != null && result.error == null && bundle.skippedImportRows == 0 && stableEvidence && !awaitingSample) {
                 tryRollup("writing rollup") {
                     // Fingerprint and host-ID repairs performed by the merge can advance the durable epoch.
                     val key = if (mergedLiveRevision == liveRevision) rollupKey else {
@@ -216,7 +218,9 @@ object StatsStore {
         return clipped.copy(tracks = tracks, counts = clipped.counts.filterKeys { it in tracks })
     }
 
-    private fun storageWarning(): String? = LiveStore.storageError()?.let { "$it。可从更多操作导出当前统计。" }
+    private fun storageWarning(importWarning: String? = null): String? =
+        listOfNotNull(LiveStore.storageError()?.let { "$it。可从更多操作导出当前统计。" }, importWarning)
+            .joinToString(" ").ifEmpty { null }
 
     private fun publishFullMerge(
         session: SessionCache,
@@ -231,14 +235,15 @@ object StatsStore {
         legacy: LegacyTotals,
         fingerprintFiles: Map<String, TrackFingerprintIndex.FileStamp?>,
         awaitingFingerprintSample: Boolean = false,
-        stableEvidence: Boolean = true
+        stableEvidence: Boolean = true,
+        importWarning: String? = null
     ): StatsData {
         val merged = BackupCodec.applyLegacy(preLegacy, legacy)
-        val result = merged.copy(storageWarning = storageWarning(), importedRevision = backupRevision)
+        val result = merged.copy(storageWarning = storageWarning(importWarning), importedRevision = backupRevision)
         synchronized(session.lock) {
             session.merge = if (result.error == null && stableEvidence) {
                 MergeCache(host, backupRevision, liveRevision, preLegacy.statisticsStart, zone, sourceId,
-                    visibility, fingerprints, preLegacy, legacy, result, fingerprintFiles, awaitingFingerprintSample)
+                    visibility, fingerprints, preLegacy, legacy, result, fingerprintFiles, awaitingFingerprintSample, importWarning)
             } else null
         }
         return result
@@ -254,7 +259,7 @@ object StatsStore {
         fingerprints: TrackFingerprintIndex.Snapshot?
     ): MergeCache? {
         if (changedTracks.isEmpty()) {
-            val updated = cached.data.copy(storageWarning = storageWarning(), importedRevision = backupRevision)
+            val updated = cached.data.copy(storageWarning = storageWarning(cached.importWarning), importedRevision = backupRevision)
             return MergeCache(
                 host = cached.host,
                 backupRevision = backupRevision,
@@ -269,6 +274,7 @@ object StatsStore {
                 data = updated,
                 fingerprintFiles = cached.fingerprintFiles,
                 awaitingFingerprintSample = cached.awaitingFingerprintSample,
+                importWarning = cached.importWarning,
                 bridgedTargets = cached.bridgedTargets,
                 trackIndex = cached.trackIndex
             )
@@ -282,142 +288,79 @@ object StatsStore {
         val start = cached.statisticsStart
         val prev = cached.preLegacyData
 
-        val daily = HashMap(prev.dailyMillis)
-        val hourly = HashMap(prev.hourlyMillis)
-        val clonedDays = HashSet<LocalDate>()
-        val tracks = LinkedHashMap(prev.tracks)
-        val playCounts = LinkedHashMap(prev.playCounts)
-        val trackDurations = LinkedHashMap(prev.listeningMillisByTrack())
-        val missingHostTrackIds = prev.missingHostTrackIds.toMutableSet()
-        val updatedEventsByTrack = HashMap(index.eventsByTrack)
-        val replacedOldEvents = HashMap<String, List<ListeningEvent>>(changedTracks.size)
+        val hourly = linkedMapOf<LocalDate, LongArray>()
+        val replacements = linkedMapOf<String, List<ListeningEvent>?>()
+        val tracks = linkedMapOf<String, TrackMeta?>()
+        val counts = linkedMapOf<String, Int?>()
+        val durations = linkedMapOf<String, Long?>()
+        var missing = prev.missingHostTrackIds
+        var eventCount = prev.events.size
         var mergedLiveRevision = liveRevision
 
         for (trackId in changedTracks) {
-            val hostTrack = host.tracks[trackId]
-            val hostTrackVisible = hostTrack == null || visibility.isVisible(hostTrack)
-            val hostListensForTrack = if (hostTrackVisible) index.hostListensByTrack[trackId].orEmpty() else emptyList()
-
-            val hostEventsForTrack = if (hostListensForTrack.isEmpty()) {
-                missingHostTrackIds.remove(trackId)
-                emptyList()
-            } else {
-                val trackMeta = hostTrack ?: run {
-                    missingHostTrackIds.add(trackId)
-                    TrackMeta(trackId, "未知歌曲", "", "", "", 0)
-                }
-                if (hostTrack != null) missingHostTrackIds.remove(trackId)
-                hostListensForTrack.map { listen ->
-                    ListeningEvent(
-                        id = "host:$sourceId:${listen.id}",
-                        track = trackMeta,
-                        spans = listOf(ListeningSpan(listen.startTimeMs, listen.durationMs)),
-                        approximate = true,
-                        libraryId = sourceId
-                    )
-                }
-            }
-
-            val match = LiveStore.matchAndBuildTrackLiveEvents(
-                trackId, hostListensForTrack, sourceId, visibility::isVisible, mergedLiveRevision, fingerprints
+            val rows = index.hostListensByTrack[trackId].orEmpty()
+            val imported = index.importedByTrack[trackId].orEmpty()
+            val track = host.tracks[trackId]
+            val subset = host.copy(
+                listens = rows,
+                tracks = if (track == null) emptyMap() else mapOf(trackId to track),
+                statisticsStart = start
             )
-            mergedLiveRevision = match.liveRevision
-            val rawImportedForTrack = index.importedByTrack[trackId].orEmpty()
-            // Guard against an imported event from another track referencing a live/host alias of this track.
-            for (liveEvent in match.liveEvents) {
-                val ownerA = index.importedAliasToTrack[liveEvent.id]
-                if (ownerA != null && ownerA != trackId) return null
-                for (alias in liveEvent.aliases) {
-                    val owner = index.importedAliasToTrack[alias]
-                    if (owner != null && owner != trackId) return null
-                }
-            }
-            val visibleImportedForTrack = if (rawImportedForTrack.isEmpty()) emptyList()
-                else LiveStore.correctImportedEvents(rawImportedForTrack).filter { visibility.isVisible(it.track) }
-
-            val combinedInput = ArrayList<ListeningEvent>(
-                hostEventsForTrack.size + match.liveEvents.size + visibleImportedForTrack.size
+            // Use the same matching, metadata, clipping and counting pipeline as a cold read.
+            val (updated, revision) = LiveStore.mergeWithRevision(
+                subset, imported, visibility::isVisible, mergedLiveRevision, zone,
+                fingerprints = fingerprints, trackScope = trackId
             )
-            combinedInput.addAll(hostEventsForTrack)
-            combinedInput.addAll(match.liveEvents)
-            combinedInput.addAll(visibleImportedForTrack)
-
-            var resolvedMeta: TrackMeta? = hostTrack?.takeIf { hostTrackVisible }
-            for (event in combinedInput) {
-                val meta = if (event.track.id == trackId) event.track else event.track.copy(id = trackId)
-                resolvedMeta = resolvedMeta?.let { ListeningEvents.mergeTrack(it, meta) } ?: meta
-            }
-
-            val newTrackEvents = if (combinedInput.isEmpty()) emptyList() else {
-                ListeningEvents.union(combinedInput).mapNotNull { original ->
-                    val clipped = original.since(start) ?: return@mapNotNull null
-                    val meta = resolvedMeta ?: clipped.track
-                    val eventTrack = if (meta.id == clipped.track.id) meta else meta.copy(id = clipped.track.id)
-                    if (clipped.track == eventTrack) clipped else clipped.copy(track = eventTrack)
+            mergedLiveRevision = revision
+            for (event in updated.events) {
+                if (event.scopedTrackId(sourceId) != trackId) return null
+                if (index.importedAliasToTrack[event.id]?.let { it != trackId } == true ||
+                    event.aliases.any { alias -> index.importedAliasToTrack[alias]?.let { it != trackId } == true }) {
+                    return null
                 }
             }
-
-            val oldTrackEvents = updatedEventsByTrack[trackId].orEmpty()
-            replacedOldEvents[trackId] = oldTrackEvents
-
-            applyTimeDelta(oldTrackEvents, newTrackEvents, zone, daily, hourly, clonedDays)
-
-            if (newTrackEvents.isEmpty()) {
-                tracks.remove(trackId)
-                playCounts.remove(trackId)
-                trackDurations.remove(trackId)
-                updatedEventsByTrack.remove(trackId)
-            } else {
-                tracks[trackId] = resolvedMeta ?: newTrackEvents.first().track
-                var count = 0
-                var totalDuration = 0L
-                for (event in newTrackEvents) {
-                    val dur = event.durationMs
-                    totalDuration += dur
-                    if (event.track.durationMs > 0 && dur >= event.track.durationMs / 2.0) count++
+            val old = index.eventsByTrack[trackId].orEmpty()
+            for (event in old) {
+                for (span in event.spans) {
+                    TimeSplitter.forEachHour(span.startMs, span.durationMs, zone) { day, hour, millis ->
+                        val hours = hourly.getOrPut(day) { prev.hoursOn(day).copyOf() }
+                        hours[hour] -= millis
+                    }
                 }
-                if (count > 0) playCounts[trackId] = count else playCounts.remove(trackId)
-                if (totalDuration > 0L) trackDurations[trackId] = totalDuration else trackDurations.remove(trackId)
-                updatedEventsByTrack[trackId] = newTrackEvents
             }
+            for ((day, values) in updated.hourlyMillis) {
+                val hours = hourly.getOrPut(day) { prev.hoursOn(day).copyOf() }
+                for (hour in values.indices) hours[hour] += values[hour]
+            }
+            if ((trackId in missing) != (trackId in updated.missingHostTrackIds)) {
+                missing = if (trackId in missing) missing - trackId else missing + trackId
+            }
+            replacements[trackId] = updated.events.ifEmpty { null }
+            eventCount += updated.events.size - old.size
+            tracks[trackId] = updated.tracks[trackId]
+            counts[trackId] = updated.playCounts[trackId]
+            durations[trackId] = updated.trackDurations[trackId]
         }
-
-        val updatedEvents = rebuildFlatEvents(prev.events, changedTracks, replacedOldEvents, updatedEventsByTrack, sourceId)
+        if (hourly.values.any { hours -> hours.any { it < 0 } }) return null
+        val hours = hourly.mapValues { (_, values) -> values.takeIf { it.any { ms -> ms > 0 } } }
+        val groups = index.eventsByTrack.updated(replacements)
         val updatedPreLegacy = prev.copy(
-            events = updatedEvents,
-            dailyMillis = daily,
-            hourlyMillis = hourly,
-            tracks = tracks,
-            playCounts = playCounts,
-            missingHostTrackIds = missingHostTrackIds,
+            events = TrackEvents(groups, eventCount),
+            dailyMillis = prev.dailyMillis.updated(hours.mapValues { it.value?.sum() }),
+            hourlyMillis = prev.hourlyMillis.updated(hours),
+            tracks = prev.tracks.updated(tracks),
+            playCounts = prev.playCounts.updated(counts),
+            missingHostTrackIds = missing,
             loadedAt = System.currentTimeMillis(),
-            trackDurations = trackDurations
+            trackDurations = prev.trackDurations.updated(durations)
         )
-        val merged = BackupCodec.applyLegacy(updatedPreLegacy, cached.visibleLegacy)
-        val result = merged.copy(storageWarning = storageWarning(), importedRevision = backupRevision)
-        val nextIndex = TrackIndex(
-            hostListensByTrack = index.hostListensByTrack,
-            eventsByTrack = updatedEventsByTrack,
-            importedByTrack = index.importedByTrack,
-            importedAliasToTrack = index.importedAliasToTrack,
-            hasImportedCrossTrackAliases = false
-        )
+        val merged = BackupCodec.updateLegacy(updatedPreLegacy, cached.data, cached.visibleLegacy, changedTracks, hours.keys)
+        val result = merged.copy(storageWarning = storageWarning(cached.importWarning), importedRevision = backupRevision)
+        val nextIndex = TrackIndex(index.hostListensByTrack, groups, index.importedByTrack, index.importedAliasToTrack, false)
         return MergeCache(
-            host = host,
-            backupRevision = backupRevision,
-            liveRevision = mergedLiveRevision,
-            statisticsStart = start,
-            zone = zone,
-            sourceId = sourceId,
-            visibility = visibility,
-            fingerprints = cached.fingerprints,
-            preLegacyData = updatedPreLegacy,
-            visibleLegacy = cached.visibleLegacy,
-            data = result,
-            fingerprintFiles = cached.fingerprintFiles,
-            awaitingFingerprintSample = cached.awaitingFingerprintSample,
-            bridgedTargets = cached.bridgedTargets,
-            trackIndex = nextIndex
+            host, backupRevision, mergedLiveRevision, start, zone, sourceId, visibility, fingerprints,
+            updatedPreLegacy, cached.visibleLegacy, result, cached.fingerprintFiles, cached.awaitingFingerprintSample,
+            cached.importWarning, cached.bridgedTargets, nextIndex
         )
     }
 
@@ -427,7 +370,7 @@ object StatsStore {
         val hostListensByTrack = cached.host.listens.groupBy { it.trackId }
         val eventsByTrack = HashMap<String, MutableList<ListeningEvent>>()
         for (event in cached.preLegacyData.events) {
-            val key = scopedTrackId(event, sourceId)
+            val key = event.scopedTrackId(sourceId)
             eventsByTrack.getOrPut(key) { mutableListOf() }.add(event)
         }
         val importedBundle = try { BackupService.importedBundle() } catch (_: Exception) { return null }
@@ -435,7 +378,7 @@ object StatsStore {
         val aliasToTrack = HashMap<String, String>()
         var crossTrackAlias = false
         for (event in importedBundle.events) {
-            val key = scopedTrackId(event, sourceId)
+            val key = event.scopedTrackId(sourceId)
             importedByTrack.getOrPut(key) { mutableListOf() }.add(event)
             val prevIdOwner = aliasToTrack.putIfAbsent(event.id, key)
             if (prevIdOwner != null && prevIdOwner != key) crossTrackAlias = true
@@ -444,93 +387,22 @@ object StatsStore {
                 if (prevAliasOwner != null && prevAliasOwner != key) crossTrackAlias = true
             }
         }
+        val prefix = SessionIdentity.hostPrefix(sourceId)
+        for (rows in hostListensByTrack.values) {
+            for (row in rows) {
+                val owner = aliasToTrack[prefix + row.id]
+                if (owner != null && owner != row.trackId) crossTrackAlias = true
+            }
+        }
         val built = TrackIndex(
             hostListensByTrack = hostListensByTrack,
-            eventsByTrack = HashMap<String, List<ListeningEvent>>(eventsByTrack.size).apply {
-                eventsByTrack.forEach { (k, v) -> put(k, v) }
-            },
+            eventsByTrack = eventsByTrack,
             importedByTrack = importedByTrack,
             importedAliasToTrack = aliasToTrack,
             hasImportedCrossTrackAliases = crossTrackAlias
         )
         cached.trackIndex = built
         return built
-    }
-
-    private fun scopedTrackId(event: ListeningEvent, sourceId: String): String =
-        if (event.libraryId == sourceId) event.track.id else "${event.libraryId}:${event.track.id}"
-
-    private fun applyTimeDelta(
-        oldEvents: List<ListeningEvent>,
-        newEvents: List<ListeningEvent>,
-        zone: ZoneId,
-        daily: MutableMap<LocalDate, Long>,
-        hourly: MutableMap<LocalDate, LongArray>,
-        clonedDays: MutableSet<LocalDate>
-    ) {
-        val oldDaily = HashMap<LocalDate, Long>()
-        val oldHourly = HashMap<LocalDate, LongArray>()
-        for (event in oldEvents) {
-            for (span in event.spans) TimeSplitter.split(span.startMs, span.durationMs, zone, oldDaily, oldHourly)
-        }
-        val newDaily = HashMap<LocalDate, Long>()
-        val newHourly = HashMap<LocalDate, LongArray>()
-        for (event in newEvents) {
-            for (span in event.spans) TimeSplitter.split(span.startMs, span.durationMs, zone, newDaily, newHourly)
-        }
-        val touchedDates = LinkedHashSet<LocalDate>(oldHourly.size + newHourly.size)
-        touchedDates.addAll(oldHourly.keys)
-        touchedDates.addAll(newHourly.keys)
-        for (date in touchedDates) {
-            val oldHours = oldHourly[date]
-            val newHours = newHourly[date]
-            val target = if (clonedDays.add(date)) {
-                (hourly[date]?.copyOf() ?: LongArray(24)).also { hourly[date] = it }
-            } else {
-                hourly.getOrPut(date) { LongArray(24) }
-            }
-            var daySum = 0L
-            for (hour in 0..23) {
-                val updated = target[hour] - (oldHours?.get(hour) ?: 0L) + (newHours?.get(hour) ?: 0L)
-                target[hour] = updated.coerceAtLeast(0L)
-                daySum += target[hour]
-            }
-            if (daySum > 0L) {
-                daily[date] = daySum
-            } else {
-                daily.remove(date)
-                hourly.remove(date)
-            }
-        }
-    }
-
-    private fun rebuildFlatEvents(
-        oldEvents: List<ListeningEvent>,
-        changedTracks: Set<String>,
-        replacedOldEvents: Map<String, List<ListeningEvent>>,
-        updatedEventsByTrack: Map<String, List<ListeningEvent>>,
-        sourceId: String
-    ): List<ListeningEvent> {
-        val allOldEmpty = changedTracks.all { replacedOldEvents[it].isNullOrEmpty() }
-        if (allOldEmpty) {
-            val addedCount = changedTracks.sumOf { updatedEventsByTrack[it]?.size ?: 0 }
-            val result = ArrayList<ListeningEvent>(oldEvents.size + addedCount)
-            result.addAll(oldEvents)
-            for (trackId in changedTracks) {
-                updatedEventsByTrack[trackId]?.let { result.addAll(it) }
-            }
-            return result
-        }
-        val removedCount = changedTracks.sumOf { replacedOldEvents[it]?.size ?: 0 }
-        val addedCount = changedTracks.sumOf { updatedEventsByTrack[it]?.size ?: 0 }
-        val result = ArrayList<ListeningEvent>((oldEvents.size - removedCount + addedCount).coerceAtLeast(0))
-        for (event in oldEvents) {
-            if (scopedTrackId(event, sourceId) !in changedTracks) result.add(event)
-        }
-        for (trackId in changedTracks) {
-            updatedEventsByTrack[trackId]?.let { result.addAll(it) }
-        }
-        return result
     }
 
     fun diagnosticPath(): String = current.databasePath?.toString() ?: "unresolved"

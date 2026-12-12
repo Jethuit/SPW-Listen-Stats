@@ -22,6 +22,11 @@ data class ListenEntry(
     val durationMs: Long
 )
 
+class HostHistory internal constructor(
+    internal val listens: List<ListenEntry>,
+    internal val tracks: Map<String, TrackMeta>
+)
+
 data class StatsData(
     val listens: List<ListenEntry>,
     val tracks: Map<String, TrackMeta>,
@@ -39,7 +44,9 @@ data class StatsData(
     val missingHostTrackIds: Set<String> = emptySet(),
     val statisticsStart: Long = 0,
     internal val trackDurations: Map<String, Long> = emptyMap(),
-    internal val bridgedTrackIds: Map<String, String> = emptyMap()
+    internal val bridgedTrackIds: Map<String, String> = emptyMap(),
+    // Keep the original host lists by reference, including rows hidden from this view.
+    internal val sourceHistory: HostHistory? = null
 ) {
     // Each published instance, including copies with a warning or error, has its own UI cache key.
     internal val snapshotIdentity = Any()

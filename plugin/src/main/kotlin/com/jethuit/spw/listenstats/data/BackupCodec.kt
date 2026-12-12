@@ -26,7 +26,14 @@ data class LegacyTotals(
     val tracks: Map<String, TrackMeta> = emptyMap(),
     val counts: Map<String, Int> = emptyMap()
 )
-data class BackupBundle(val events: List<ListeningEvent>, val legacy: LegacyTotals = LegacyTotals())
+data class BackupBundle(
+    val events: List<ListeningEvent>,
+    val legacy: LegacyTotals = LegacyTotals(),
+    val skippedImportRows: Int = 0
+) {
+    internal val importWarning: String? get() = if (skippedImportRows == 0) null
+        else "已跳过 ${skippedImportRows} 条损坏的导入批次记录，原记录已保留"
+}
 
 object BackupCodec {
     private const val FORMAT = "spw-listen-stats-backup"
@@ -64,7 +71,14 @@ object BackupCodec {
         }
     }
 
-    fun writeAtomic(target: Path, bundle: BackupBundle, compress: Boolean = isCompressedPath(target)) {
+    fun writeAtomic(target: Path, bundle: BackupBundle, compress: Boolean = isCompressedPath(target)) =
+        writeCanonical(target, bundle.copy(events = ListeningEvents.union(bundle.events)), compress)
+
+    /** The recorder has already reconciled and clipped these events in a single pass. */
+    internal fun writeCanonical(
+        target: Path, bundle: BackupBundle, compress: Boolean = isCompressedPath(target),
+        beforeReplace: () -> Unit = {}
+    ) {
         val absolute = target.toAbsolutePath().normalize()
         absolute.parent?.let { Files.createDirectories(it) }
         val temporary = Files.createTempFile(absolute.parent, ".listen-stats-backup-", ".tmp")
@@ -77,6 +91,7 @@ object BackupCodec {
                 }
             }
             verify(temporary)
+            beforeReplace()
             try {
                 Files.move(temporary, absolute, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             } catch (_: AtomicMoveNotSupportedException) {
@@ -96,18 +111,24 @@ object BackupCodec {
         return if (first == 0x1F && second == 0x8B) GZIPInputStream(buffered, 64 * 1024) else buffered
     }
 
-    private fun readStream(raw: InputStream): BackupBundle {
+    /** Consumers must not commit until the footer and GZIP trailer have been verified. */
+    internal fun stream(path: Path, accept: (ListeningEvent) -> Unit): LegacyTotals =
+        Files.newInputStream(path).use { readStream(it, accept).legacy }
+
+    private fun readStream(raw: InputStream, accept: ((ListeningEvent) -> Unit)? = null): BackupBundle {
         val stream = maybeDecompress(raw)
         BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
             val firstLine = reader.readLine() ?: throw IllegalArgumentException("备份文件为空")
             val header = runCatching { Json.parseToJsonElement(firstLine).jsonObject }.getOrNull()
             if (header != null && header["format"]?.jsonPrimitive?.contentOrNull == FORMAT &&
                 header["version"]?.jsonPrimitive?.intOrNull == 3) {
-                return parseV3Stream(header, reader, collect = true)!!
+                return parseV3Stream(header, reader, collect = true, accept = accept)!!
             }
             val rest = reader.readText()
             val full = if (rest.isEmpty()) firstLine else "$firstLine\n$rest"
-            return decodeLegacyOrV2(full)
+            val bundle = decodeLegacyOrV2(full)
+            if (accept != null) bundle.events.forEach(accept)
+            return bundle
         }
     }
 
@@ -129,8 +150,7 @@ object BackupCodec {
             digest.update('\n'.code.toByte())
         }
 
-        val unionedEvents = ListeningEvents.union(bundle.events)
-        for (event in unionedEvents) {
+        for (event in bundle.events) {
             val line = buildJsonObject {
                 put("type", "event")
                 put("id", event.id)
@@ -184,7 +204,7 @@ object BackupCodec {
         val checksum = digest.digest().joinToString("") { "%02x".format(it) }
         val footer = buildJsonObject {
             put("type", "footer")
-            put("eventCount", unionedEvents.size)
+            put("eventCount", bundle.events.size)
             put("legacyHourCount", sortedHours.size)
             put("legacyTrackCount", bundle.legacy.tracks.size)
             put("checksum", checksum)
@@ -193,7 +213,10 @@ object BackupCodec {
         writer.write('\n'.code)
     }
 
-    private fun parseV3Stream(header: JsonObject, reader: BufferedReader, collect: Boolean): BackupBundle? {
+    private fun parseV3Stream(
+        header: JsonObject, reader: BufferedReader, collect: Boolean,
+        accept: ((ListeningEvent) -> Unit)? = null
+    ): BackupBundle? {
         require(header["format"]?.jsonPrimitive?.content == FORMAT) { "不是听歌统计备份" }
         require(header["version"]?.jsonPrimitive?.int == 3) { "备份版本不受支持" }
 
@@ -228,7 +251,7 @@ object BackupCodec {
                 "event" -> {
                     val parsed = parseEvent(obj, ids, fingerprintField = true)
                     eventCount++
-                    events?.add(parsed)
+                    if (accept != null) accept(parsed) else events?.add(parsed)
                 }
                 "legacyHour" -> {
                     val (date, array) = parseLegacyHourRow(obj, seenDates)
@@ -298,33 +321,44 @@ object BackupCodec {
         return BackupBundle(parsed, parseLegacy(legacy["records"]!!.jsonArray, legacy["tracks"]!!.jsonArray))
     }
 
+    internal fun parseSpans(array: JsonArray, allowClockCorrection: Boolean = false): List<ListeningSpan> {
+        require(array.size <= MAX_SPANS_PER_EVENT) { "单次会话片段过多" }
+        val spans = array.map {
+            val pair = it.jsonArray
+            require(pair.size == 2)
+            val start = pair[0].jsonPrimitive.long
+            val duration = pair[1].jsonPrimitive.long
+            ListeningSpan(start, duration)
+        }
+        validateSpans(spans, allowClockCorrection)
+        return spans
+    }
+
+    internal fun validateSpans(spans: List<ListeningSpan>, allowClockCorrection: Boolean = false) {
+        require(spans.size <= MAX_SPANS_PER_EVENT)
+        var end = 0L
+        for (span in spans) {
+            val start = if (allowClockCorrection) maxOf(end, span.startMs) else span.startMs
+            require(span.startMs >= 0 && span.durationMs in 1..604_800_000L && start in end..MAX_TIME - span.durationMs) {
+                "收听片段时间不合法、重叠或顺序错误"
+            }
+            end = start + span.durationMs
+        }
+    }
+
+    internal fun parseAliases(array: JsonArray): Set<String> = array.map { it.jsonPrimitive.content }.toSet().also { aliases ->
+        require(aliases.size <= 100 && aliases.all { it.isNotBlank() && it.length <= 500 })
+    }
+
     private fun parseEvent(obj: JsonObject, ids: MutableSet<String>, fingerprintField: Boolean = false): ListeningEvent {
         val id = obj.string("id")
         require(id.isNotBlank() && ids.add(id)) { "会话 ID 重复或为空" }
         val library = obj.string("library")
         java.util.UUID.fromString(library)
         val track = parseTrack(obj["track"]!!.jsonObject)
-        fun parseSpans(array: JsonArray): List<ListeningSpan> {
-            require(array.size <= MAX_SPANS_PER_EVENT) { "单次会话片段过多" }
-            val spans = array.map {
-                val pair = it.jsonArray
-                require(pair.size == 2)
-                val start = pair[0].jsonPrimitive.long
-                val duration = pair[1].jsonPrimitive.long
-                require(start in 0..MAX_TIME && duration in 1..604_800_000L && start <= MAX_TIME - duration) {
-                    "收听片段时间不合法"
-                }
-                ListeningSpan(start, duration)
-            }
-            require(spans.zipWithNext().all { (a, b) -> a.startMs + a.durationMs <= b.startMs }) {
-                "同一会话的收听片段重叠或顺序错误"
-            }
-            return spans
-        }
         val spans = parseSpans(obj["spans"]!!.jsonArray)
         val precise = obj["preciseSpans"]?.jsonArray?.let { parseSpans(it) }
-        val aliases = obj["aliases"]!!.jsonArray.map { it.jsonPrimitive.content }.toSet()
-        require(aliases.size <= 100 && aliases.all { it.isNotBlank() && it.length <= 500 })
+        val aliases = parseAliases(obj["aliases"]!!.jsonArray)
         val fingerprint = if (fingerprintField) {
             (obj["afp"] as? JsonPrimitive)?.contentOrNull?.takeIf(AudioFingerprint::isSupported)
         } else null
@@ -386,6 +420,25 @@ object BackupCodec {
             tracks = totals.tracks, playCounts = totals.counts)
     }
 
+    internal fun updateLegacy(
+        current: StatsData, previous: StatsData, legacy: LegacyTotals,
+        changed: Set<String>, days: Set<LocalDate>
+    ): StatsData {
+        if (legacy.hours.isEmpty() && legacy.tracks.isEmpty() && legacy.counts.isEmpty()) return current
+        fun <K, V : Any> Map<K, V>.select(keys: Set<K>) =
+            keys.mapNotNull { key -> get(key)?.let { key to it } }.toMap()
+        val affected = mergeLegacy(
+            LegacyTotals(current.hourlyMillis.select(days), current.tracks.select(changed), current.playCounts.select(changed)),
+            LegacyTotals(legacy.hours.select(days), legacy.tracks.select(changed), legacy.counts.select(changed))
+        )
+        return current.copy(
+            hourlyMillis = previous.hourlyMillis.updated(days.associateWith { affected.hours[it] }),
+            dailyMillis = previous.dailyMillis.updated(days.associateWith { affected.hours[it]?.sum() }),
+            tracks = previous.tracks.updated(changed.associateWith { affected.tracks[it] }),
+            playCounts = previous.playCounts.updated(changed.associateWith { affected.counts[it] })
+        )
+    }
+
     private fun mergeLegacy(a: LegacyTotals, b: LegacyTotals): LegacyTotals {
         val hours = a.hours.mapValues { it.value.copyOf() }.toMutableMap()
         b.hours.forEach { (date, incoming) ->
@@ -442,14 +495,18 @@ object BackupCodec {
         put("album", track.album); put("albumArtist", track.albumArtist); put("durationMs", track.durationMs)
         if (track.path.isNotBlank()) put("path", track.path)
     }
+    internal fun validTrack(track: TrackMeta): Boolean =
+        track.id.isNotBlank() && track.durationMs in 0..604_800_000L &&
+            listOf(track.id, track.title, track.artist, track.album, track.path).all { it.length <= 16_384 }
+
     private fun parseTrack(obj: JsonObject): TrackMeta {
         val id = obj.string("id")
         val duration = obj["durationMs"]!!.jsonPrimitive.long
         val path = obj["path"]?.jsonPrimitive?.contentOrNull.orEmpty()
-        require(path.length <= 16_384) { "文件路径过长" }
-        require(id.isNotBlank() && duration in 0..604_800_000L) { "歌曲信息不合法" }
         return TrackMeta(id, obj.string("title"), obj.string("artist"), obj.string("album"),
-            obj["albumArtist"]?.jsonPrimitive?.contentOrNull.orEmpty(), duration, path)
+            obj["albumArtist"]?.jsonPrimitive?.contentOrNull.orEmpty(), duration, path).also {
+            require(validTrack(it)) { "歌曲信息不合法" }
+        }
     }
     private fun JsonObject.string(key: String) = this[key]!!.jsonPrimitive.content.also {
         require(it.length <= 16_384) { "文本字段过长" }

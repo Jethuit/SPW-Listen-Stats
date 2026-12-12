@@ -1,3 +1,7 @@
+@file:OptIn(com.xuncorp.spw.workshop.api.UnstableSpwWorkshopApi::class)
+
+import com.jethuit.spw.listenstats.Prefs
+import com.xuncorp.spw.workshop.api.config.ConfigHelper
 import com.jethuit.spw.listenstats.PluginState
 import com.jethuit.spw.listenstats.data.*
 import com.xuncorp.spw.workshop.api.PlaybackExtensionPoint
@@ -169,15 +173,52 @@ fun main(args: Array<String>) {
         Files.deleteIfExists(DataFiles.directory().resolve("source-id.backup.txt"))
         Files.writeString(DataFiles.directory().resolve("source-id.txt"), "broken")
         LiveStore.load()
+        DataFiles.initializeIdentity()
         check(DataFiles.sourceId() == old)
         val after = BackupCodec.apply(LiveStore.merge(host(150_000)), BackupBundle(before.events))
         check(total(after) == 150_000L && after.playCount(song.id) == 1)
     }
-    test("redundant identity survives corruption without live rows; imports never define local identity") {
+    test("identity migration requires a verified configuration backup and can recover without live rows") {
         isolate(root, "source-backup")
-        val old = DataFiles.sourceId()
-        Files.writeString(DataFiles.directory().resolve("source-id.txt"), "broken")
-        check(DataFiles.sourceId() == old)
+        val dir = Files.createDirectories(DataFiles.directory()).toAbsolutePath()
+        val old = UUID.randomUUID().toString()
+        val primary = Files.writeString(dir.resolve("source-id.txt"), old)
+        val backup = Files.writeString(dir.resolve("source-id.backup.txt"), old)
+        val config = dir.resolve("config.json")
+        var writable = false
+        val values = mutableMapOf<String, String>()
+        val helper = Proxy.newProxyInstance(ConfigHelper::class.java.classLoader,
+            arrayOf(ConfigHelper::class.java)) { _, method, args ->
+            when (method.name) {
+                "getConfigPath" -> config
+                "get" -> values[args[0]] ?: args[1]
+                "set" -> values.put(args[0] as String, args[1] as String)
+                "reload" -> {
+                    values.clear()
+                    if (Files.exists(config)) values["sourceIdBackup"] = Files.readString(config)
+                    true
+                }
+                "save" -> {
+                    if (writable) Files.writeString(config, values.getValue("sourceIdBackup"))
+                    writable
+                }
+                else -> error(method.name)
+            }
+        }
+        val field = Prefs::class.java.getDeclaredField("helper").apply { isAccessible = true }
+        field.set(Prefs, helper)
+        try {
+            DataFiles.initializeIdentity()
+            check(DataFiles.sourceId() == old && Files.exists(primary) && Files.exists(backup))
+            writable = true
+            DataFiles.initializeIdentity()
+            check(Files.notExists(primary) && Files.notExists(backup) && Files.readString(config) == old)
+            LocalStatsDb.saveMeta(dir, LocalStatsDb.META_SOURCE_ID, null)
+            DataFiles.initializeIdentity()
+            check(DataFiles.sourceId() == old && LocalStatsDb.readMeta(dir, LocalStatsDb.META_SOURCE_ID) == old)
+        } finally { field.set(Prefs, null) }
+    }
+    test("imports never define local identity") {
         val foreign = UUID.randomUUID().toString()
         val foreignExport = BackupCodec.encode(BackupBundle(listOf(ListeningEvent("foreign", song,
             listOf(ListeningSpan(START, 150_000)), libraryId = foreign))))
@@ -196,7 +237,8 @@ fun main(args: Array<String>) {
         val stale = LiveStore.snapshot().single()
         val exported = stale.event().copy(spans = listOf(ListeningSpan(START, 160_000)))
         val replacement = UUID.randomUUID().toString()
-        Files.writeString(DataFiles.directory().resolve("source-id.txt"), replacement)
+        LocalStatsDb.saveMeta(DataFiles.directory(), LocalStatsDb.META_SOURCE_ID, replacement)
+        DataFiles.initializeIdentity()
         val result = BackupCodec.apply(LiveStore.merge(host(151_000)), BackupBundle(listOf(exported)))
         check(total(result) == 160_000L && result.playCount(song.id) == 1)
         LiveStore.upsert(stale) // The running accumulator may retain the pre-repair alias.
@@ -296,7 +338,8 @@ fun main(args: Array<String>) {
             .copy(spans = listOf(ListeningSpan(START, 160_000)))
         val oldBackup = BackupCodec.decode(BackupCodec.encode(BackupBundle(listOf(old))))
         val replacement = UUID.randomUUID().toString()
-        Files.writeString(DataFiles.directory().resolve("source-id.txt"), replacement)
+        LocalStatsDb.saveMeta(DataFiles.directory(), LocalStatsDb.META_SOURCE_ID, replacement)
+        DataFiles.initializeIdentity()
         val migrated = LiveStore.merge(host(140_000))
         val primary = migrated.events.single()
         check(primary.id.startsWith("live:") && primary.libraryId == replacement)

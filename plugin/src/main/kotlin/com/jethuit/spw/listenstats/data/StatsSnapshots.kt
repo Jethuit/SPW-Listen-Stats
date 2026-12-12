@@ -56,7 +56,10 @@ class StatsSnapshotSession(
 
     suspend fun reset(start: Long) = changeStatistics { BackupService.resetStatistics(start) }
 
-    suspend fun restore(expectedStart: Long) = changeStatistics { BackupService.restoreStatistics(expectedStart) }
+    suspend fun restore(expectedStart: Long) = restore(StatisticsStart.Boundary.Valid(expectedStart))
+
+    internal suspend fun restore(expectedStart: StatisticsStart.Boundary) =
+        changeStatistics { BackupService.restoreStatistics(expectedStart) }
 
     internal enum class UndoResult { Empty, Cancelled, Undone }
 

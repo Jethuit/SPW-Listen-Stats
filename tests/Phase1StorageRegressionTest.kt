@@ -10,6 +10,7 @@ import kotlinx.serialization.json.put
 import java.lang.reflect.Proxy
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.FileTime
 import java.time.Instant
 import java.time.LocalDate
 import java.util.TimeZone
@@ -83,6 +84,181 @@ fun runPhaseOneStorage(work: Path, includeConfigurationUndo: Boolean) {
         }
     }
 
+    test("malformed live rows stay intact while healthy and new sessions survive reload") {
+        isolate(root, "damaged-live-rows")
+        fun row(id: String) = LiveSession(id, id, EPOCH, 1_000, id, "", "", "", 5_000, true)
+        val ids = listOf("before", "json", "short", "zero", "aliases", "after")
+        ids.forEach { LiveStore.upsert(row(it)) }
+        LiveStore.save()
+        LiveStore.close()
+        SqliteDriver.openReadWrite(LocalStatsDb.databasePath()).use { db ->
+            exec(db, "UPDATE live_sessions SET spans_json = 'broken' WHERE id = 'json'")
+            exec(db, "UPDATE live_sessions SET spans_json = '[[1]]' WHERE id = 'short'")
+            exec(db, "UPDATE live_sessions SET spans_json = '[[1,0]]' WHERE id = 'zero'")
+            exec(db, "UPDATE live_sessions SET rejected_host_ids = '{}' WHERE id = 'aliases'")
+        }
+        LiveStore.load()
+        check(LiveStore.storageError() == null)
+        check(LiveStore.sessionsForTrack("short").isEmpty())
+        // A by-ID lookup must not turn an unreadable existing row into an insertion.
+        LiveStore.upsert(row("json"))
+        check(LiveStore.snapshot().map { it.id } == listOf("before", "after"))
+        LiveStore.upsert(row("new"))
+        LiveStore.save()
+        check(LiveStore.storageError()?.contains("4 条") == true)
+        check(!LiveStore.canUseRollup(LiveStore.revision()))
+        LiveStore.close()
+        LiveStore.load()
+        check(LiveStore.snapshot().map { it.id } == listOf("before", "after", "new"))
+        SqliteDriver.openReadOnly(LocalStatsDb.databasePath()).use { db ->
+            db.createStatement().use { statement ->
+                statement.executeQuery("SELECT spans_json FROM live_sessions WHERE id = 'json'").use { rows ->
+                    check(rows.next() && rows.getString(1) == "broken")
+                }
+            }
+        }
+    }
+
+    test("opening a local database checkpoints a large WAL without losing committed metadata") {
+        isolate(root, "large-wal")
+        val dir = DataFiles.directory()
+        val db = LocalStatsDb.databasePath(dir)
+        LocalStatsDb.saveMeta(dir, "fixture", "ok")
+        LocalStatsDb.close()
+        SqliteDriver.openReadWrite(db).use { writer ->
+            writer.createStatement().use { it.execute("PRAGMA wal_autocheckpoint=0") }
+            exec(writer, "INSERT INTO meta (key,value) VALUES ('fixture_blob',zeroblob(2097152))")
+            val wal = db.resolveSibling("listen-stats.db-wal")
+            check(Files.size(wal) > 1_048_576L)
+            check(LocalStatsDb.readMeta(dir, "fixture") == "ok")
+            check(Files.size(wal) <= 1_048_576L)
+        }
+    }
+
+    test("v5 migration preserves the old database, isolates invalid totals and retains batch links") {
+        isolate(root, "upgrade-v5")
+        val dir = DataFiles.directory()
+        val source = DataFiles.sourceId()
+        val db = LocalStatsDb.databasePath()
+        val original = ListeningEvent("record", TrackMeta("song", "Song", "", "", "", 10_000),
+            listOf(ListeningSpan(EPOCH, 6_000)), setOf("live:older"), approximate = true,
+            preciseSpans = listOf(ListeningSpan(EPOCH, 2_000)))
+        LocalStatsDb.appendImportBatch(dir, "one", listOf(original), LegacyTotals())
+        val withFingerprint = original.copy(audioFingerprint = "afp1:" + "a".repeat(32))
+        LocalStatsDb.appendImportBatch(dir, "two", listOf(withFingerprint), LegacyTotals())
+        for (id in listOf("valid", "invalid")) {
+            LiveStore.upsert(LiveSession(id, "song", EPOCH, 3000, "Song", "", "", "", 10_000, true,
+                rejectedHostIds = setOf("host:$source:old")))
+        }
+        LiveStore.save()
+        LiveStore.close()
+        SqliteDriver.openReadWrite(db).use { connection ->
+            exec(connection, """UPDATE live_sessions SET spans_json='[[$EPOCH,3000]]', rejected_host_ids='["host:$source:old"]'""")
+            exec(connection, "UPDATE live_sessions SET duration_ms=60000 WHERE id='invalid'")
+            exec(connection, """UPDATE imported_events SET aliases_json='["live:older"]',
+                spans_json='[[$EPOCH,6000]]', precise_spans_json='[[$EPOCH,2000]]'""")
+            for (table in listOf("live_sessions", "imported_events")) {
+                for (column in listOf("span_count", "link_count", "precise_count")) {
+                    exec(connection, "ALTER TABLE $table DROP COLUMN $column")
+                }
+            }
+            exec(connection, "DROP TRIGGER delete_batch_details")
+            exec(connection, "DROP TABLE session_links")
+            exec(connection, "DROP TABLE listening_spans")
+            exec(connection, "PRAGMA user_version=5")
+        }
+        val copies = dir.resolve("migration-backups")
+        Files.writeString(copies, "blocked")
+        check(runCatching { LocalStatsDb.nextLiveSequence(dir) }.isFailure)
+        SqliteDriver.openReadOnly(db).use { connection ->
+            connection.createStatement().use { sql ->
+                sql.executeQuery("PRAGMA user_version").use { check(it.next() && it.getInt(1) == 5) }
+            }
+        }
+        Files.delete(copies)
+        LiveStore.load()
+        val row = LiveStore.snapshot().single()
+        check(row.id == "valid" && row.rejectedHostIds == setOf("host:$source:old"))
+        check(LiveStore.storageError()?.contains("1 条") == true)
+        check(LocalStatsDb.readAllImported(dir).events == listOf(original, withFingerprint))
+        check(LocalStatsDb.deleteLatestImportBatch(dir))
+        check(LocalStatsDb.readAllImported(dir).events == listOf(original))
+        check(LocalStatsDb.deleteLatestImportBatch(dir))
+        LiveStore.close()
+        LiveStore.load()
+        val copy = Files.list(copies).use { files -> files.filter { it.toString().endsWith(".db") }.toList().single() }
+        SqliteDriver.openReadOnly(copy).use { connection ->
+            connection.createStatement().use { sql ->
+                sql.executeQuery("PRAGMA user_version").use { check(it.next() && it.getInt(1) == 5) }
+                sql.executeQuery("SELECT spans_json FROM live_sessions WHERE id='valid'").use {
+                    check(it.next() && it.getString(1) == "[[$EPOCH,3000]]")
+                }
+            }
+        }
+        SqliteDriver.openReadOnly(db).use { connection ->
+            connection.createStatement().use { sql ->
+                sql.executeQuery("SELECT COUNT(*) FROM listening_spans WHERE batch_id > 0").use {
+                    check(it.next() && it.getInt(1) == 0)
+                }
+                sql.executeQuery("SELECT spans_json FROM live_sessions WHERE id='invalid'").use {
+                    check(it.next() && it.getString(1) == "[[$EPOCH,3000]]")
+                }
+            }
+        }
+    }
+
+    test("rejections found after two imports are applied before union and export") {
+        val base = isolate(root, "late-rejection")
+        val old = "host:${DataFiles.sourceId()}:old"
+        val live = LiveSession("next", "song", EPOCH + 5000, 3000, "Song", "", "", "", 7000, true,
+            mutableListOf(ListeningSpan(EPOCH + 5000, 3000)), hostId = old)
+        LiveStore.upsert(live)
+        val file = base.resolve("backup.gz")
+        for (event in listOf(live.event(), ListeningEvent(old, live.trackMeta(),
+            listOf(ListeningSpan(EPOCH, 4000)), approximate = true))) {
+            BackupCodec.writeAtomic(file, BackupBundle(listOf(event)))
+            BackupService.importFile(file)
+        }
+        val host = StatsData.empty().copy(tracks = mapOf("song" to live.trackMeta()), listens = listOf(
+            ListenEntry("old", "song", EPOCH, 4000), ListenEntry("next", "song", EPOCH + 5000, 3000)))
+        val merged = BackupService.mergeWithLive(host)
+        check(merged.dailyMillis.values.sum() == 7000L && merged.playCount("song") == 1)
+        BackupService.exportFile(file, merged)
+        val output = BackupCodec.read(file)
+        check(output.events.size == 2 && output.events.sumOf { it.durationMs } == 7000L)
+        check(output.events.none { old in it.aliases })
+    }
+
+    test("hidden sources survive export, failed reads cannot replace a backup, and reset still clips it") {
+        val base = isolate(root, "hidden-export")
+        allowLibraryRead()
+        val absent = base.resolve("missing.wav").toString()
+        val track = TrackMeta("song", "Song", "", "", "", 10_000, absent)
+        val file = base.resolve("history.gz")
+        BackupCodec.writeAtomic(file, BackupBundle(listOf(ListeningEvent("import", track,
+            listOf(ListeningSpan(EPOCH, 4000))))))
+        BackupService.importFile(file)
+        LiveStore.upsert(LiveSession("live", "song", EPOCH + 30_000, 3000, "Song", "", "", "", 10_000,
+            true, path = absent))
+        val host = StatsData.empty().copy(listens = listOf(ListenEntry("row", "song", EPOCH + 60_000, 6000)),
+            tracks = mapOf(track.id to track))
+        val page = BackupService.mergeWithLive(host)
+        check(page.events.isEmpty())
+        BackupService.exportFile(file, page)
+        check(BackupCodec.read(file).events.sumOf { it.durationMs } == 13_000L)
+        val bytes = Files.readAllBytes(file)
+        kotlinx.coroutines.runBlocking {
+            check(runCatching {
+                BackupService.exportWithConfirmation(file, StatsData.empty(error = "unavailable")) { true }
+            }.isFailure)
+        }
+        check(runCatching { BackupService.exportFile(file, page.copy(error = "failed refresh")) }.isFailure)
+        check(bytes.contentEquals(Files.readAllBytes(file)))
+        BackupService.resetStatistics(EPOCH + 31_000)
+        BackupService.exportFile(file, BackupService.mergeWithLive(host))
+        check(BackupCodec.read(file).events.sumOf { it.durationMs } == 8000L)
+    }
+
     test("v3 compressed streaming backup handles >105,000 events with tamper & truncation detection") {
         isolate(root, "scale-105k")
         val libId = UUID.randomUUID().toString()
@@ -113,6 +289,12 @@ fun runPhaseOneStorage(work: Path, includeConfigurationUndo: Boolean) {
         check(decoded.events.size == count) { "Expected $count events, got ${decoded.events.size}" }
         check(decoded.events.first().id == "ev-0" && decoded.events.last().id == "ev-${count - 1}")
         println("  105k v3.gz size=${"%.2f".format(bytes / 1048576.0)}MB write=${writeMs}ms read=${readMs}ms")
+
+        val partial = root.resolve("partial.json")
+        BackupCodec.writeAtomic(partial, BackupBundle(events.take(405)))
+        Files.writeString(partial, Files.readString(partial).replace("ev-404", "ev-bad"))
+        check(runCatching { BackupService.importFile(partial) }.isFailure)
+        check(BackupService.undoRevision() == null && LocalStatsDb.readAllImported(DataFiles.directory()).events.isEmpty())
 
         // Plain-text v3 tamper and truncation checks
         val plain = root.resolve("small-v3.json")
@@ -178,6 +360,18 @@ fun runPhaseOneStorage(work: Path, includeConfigurationUndo: Boolean) {
         check(merged.events.map { it.id }.toSet() == setOf("live:migrated-1", "imp-1", "imp-2"))
         check(Files.readString(importedFile) == importedText) { "Legacy imported.json must remain untouched" }
 
+        val later = dir.resolve("later.spwstats.gz")
+        BackupCodec.writeAtomic(later, BackupBundle(listOf(
+            ListeningEvent("later", nextTrack, listOf(ListeningSpan(EPOCH + 60_000, 5_000)))
+        )))
+        BackupService.importFile(later)
+        LiveStore.close()
+        Files.setLastModifiedTime(importedFile, FileTime.fromMillis(Files.getLastModifiedTime(importedFile).toMillis() + 60_000))
+        LiveStore.load()
+        val undoLater = checkNotNull(BackupService.undoRevision())
+        check(LocalStatsDb.readAllImported(dir).events.map { it.id } == listOf("imp-1", "imp-2", "later"))
+        BackupService.undoImport(undoLater)
+
         // Migrated undo slot works across two steps: undo imp-2, then undo imp-1.
         val rev2 = checkNotNull(BackupService.undoRevision())
         BackupService.undoImport(rev2)
@@ -185,6 +379,10 @@ fun runPhaseOneStorage(work: Path, includeConfigurationUndo: Boolean) {
         val rev1 = checkNotNull(BackupService.undoRevision())
         BackupService.undoImport(rev1)
         check(BackupService.mergeWithLive(StatsData.empty()).events.map { it.id }.toSet() == setOf("live:migrated-1"))
+        check(BackupService.undoRevision() == null)
+        Files.writeString(importedFile, "damaged old backup")
+        LiveStore.close()
+        LiveStore.load()
         check(BackupService.undoRevision() == null)
     }
 
@@ -213,6 +411,9 @@ fun runPhaseOneStorage(work: Path, includeConfigurationUndo: Boolean) {
 
         BackupService.importFile(b1)
         check(summary() == (setOf("e1") to 6_000L))
+        // Existing SQLite history without a legacy marker keeps its own undo order.
+        val misplaced = DataFiles.directory().resolve("imported.json")
+        Files.writeString(misplaced, "unreadable legacy copy")
         BackupService.importFile(b2)
         check(summary() == (setOf("e1", "e2") to 13_000L))
         BackupService.importFile(b3)
@@ -230,6 +431,146 @@ fun runPhaseOneStorage(work: Path, includeConfigurationUndo: Boolean) {
         BackupService.undoImport(checkNotNull(BackupService.undoRevision()))
         check(summary() == (emptySet<String>() to 0L))
         check(BackupService.undoRevision() == null)
+        check(Files.readString(misplaced) == "unreadable legacy copy")
+    }
+
+    test("fingerprint-only imports share v3 rows and retain export and undo order") {
+        val base = isolate(root, "fingerprint-import")
+        val dir = DataFiles.directory()
+        val track = TrackMeta("song", "Original", "Artist", "", "", 10_000)
+        val first = (1..4).map { i ->
+            ListeningEvent("play-$i", track, listOf(ListeningSpan(EPOCH + i * 20_000, 6_000)))
+        }
+        fun importEvents(name: String, events: List<ListeningEvent>): List<ListeningEvent> {
+            val file = base.resolve("$name.spwstats.gz")
+            BackupCodec.writeAtomic(file, BackupBundle(events))
+            return BackupService.importFile(file).events
+        }
+        val original = importEvents("first", first)
+        LocalStatsDb.close()
+        SqliteDriver.openReadWrite(LocalStatsDb.databasePath(dir)).use { connection ->
+            exec(connection, "DROP TABLE imported_event_fingerprints")
+            exec(connection, "PRAGMA user_version = 3")
+        }
+        val enriched = first.map { it.copy(audioFingerprint = "afp1:" + "a".repeat(32)) }
+        val second = importEvents("second", listOf(
+            enriched[0], enriched[1].copy(track = track.copy(title = "Edited")),
+            enriched[2], enriched[3].copy(spans = listOf(ListeningSpan(EPOCH + 80_000, 9_000)))
+        ))
+        // A duplicate of a mixed batch must find both full rows and fingerprint references.
+        BackupService.importFile(base.resolve("second.spwstats.gz"))
+        LocalStatsDb.close()
+        fun checkState(expected: List<ListeningEvent>, full: Int, references: Int) {
+            val logical = ListeningEvents.union(expected)
+            check(LocalStatsDb.readAllImported(dir).events == expected)
+            val stats = BackupService.mergeWithLive(StatsData.empty())
+            check(stats.dailyMillis.values.sum() == logical.sumOf { it.durationMs })
+            val exported = base.resolve("export.spwstats.gz")
+            BackupService.exportFile(exported, StatsData.empty())
+            check(BackupCodec.read(exported).events == logical)
+            SqliteDriver.openReadOnly(LocalStatsDb.databasePath(dir)).use { connection ->
+                connection.createStatement().use { statement ->
+                    statement.executeQuery("""
+                        SELECT (SELECT COUNT(*) FROM imported_events),
+                               (SELECT COUNT(*) FROM imported_event_fingerprints)
+                    """.trimIndent()).use { rows ->
+                        check(rows.next() && rows.getInt(1) == full && rows.getInt(2) == references)
+                    }
+                }
+            }
+        }
+        fun undo() = BackupService.undoImport(checkNotNull(BackupService.undoRevision()))
+        checkState(original + second, 6, 2)
+        undo()
+        checkState(original + second, 6, 2)
+        undo()
+        checkState(original, 4, 0)
+        undo()
+        checkState(emptyList(), 0, 0)
+        check(BackupService.undoRevision() == null)
+    }
+
+    test("indexed import lookup spans batches of IDs and preserves same-ID variants") {
+        isolate(root, "indexed-import")
+        val dir = DataFiles.directory()
+        val track = TrackMeta("song", "Song", "", "", "", 10_000)
+        val original = (0..409).map { i ->
+            ListeningEvent("event-$i", track, listOf(ListeningSpan(EPOCH + i * 10_000, 6_000)))
+        }
+        LocalStatsDb.appendImportBatch(dir, "first", original, LegacyTotals())
+        val foreign = original.last().copy(libraryId = UUID.randomUUID().toString())
+        val richer = original.first().copy(audioFingerprint = "afp1:" + "0".repeat(32))
+        val changed = original.dropLast(1) + foreign + richer
+        LocalStatsDb.appendImportBatch(dir, "mixed", changed, LegacyTotals())
+        LocalStatsDb.appendImportBatch(dir, "repeat", changed, LegacyTotals())
+        check(LocalStatsDb.readAllImported(dir).events == original + foreign + richer)
+        check(LocalStatsDb.deleteLatestImportBatch(dir))
+        check(LocalStatsDb.readAllImported(dir).events == original + foreign + richer)
+        check(LocalStatsDb.deleteLatestImportBatch(dir))
+        check(LocalStatsDb.readAllImported(dir).events == original)
+    }
+
+    test("damaged import rows and references remain on disk while healthy history can be exported") {
+        val base = isolate(root, "damaged-import")
+        allowLibraryRead()
+        val dir = DataFiles.directory()
+        val path = LocalStatsDb.databasePath(dir)
+        val track = TrackMeta("song", "Song", "", "", "", 10_000)
+        val good = ListeningEvent("healthy", track, listOf(ListeningSpan(EPOCH, 6_000)))
+        val bad = good.copy(id = "damaged")
+        val file = base.resolve("input.spwstats.gz")
+        fun importRows(vararg events: ListeningEvent) {
+            BackupCodec.writeAtomic(file, BackupBundle(events.toList()))
+            BackupService.importFile(file)
+        }
+        importRows(good, bad)
+        importRows(bad.copy(audioFingerprint = "afp1:" + "1".repeat(32)))
+        SqliteDriver.openReadWrite(path).use { connection ->
+            exec(connection, "UPDATE imported_events SET spans_json = '[[-1,6000]]' WHERE event_id = 'damaged'")
+            exec(connection, "INSERT INTO imported_legacy_hours VALUES (1, 'invalid day', '[]')")
+            exec(connection, "INSERT INTO imported_legacy_hours VALUES (1, '2026-11-01', '{}')")
+        }
+        // A corrupt candidate with the same ID must not hide a valid new recording.
+        val replacement = bad.copy(spans = listOf(ListeningSpan(EPOCH, 8_000)))
+        importRows(good, replacement)
+        val input = BackupService.importedBundle()
+        check(input.events == listOf(good, replacement) && input.skippedImportRows == 4)
+        val stats = BackupService.mergeWithLive(StatsData.empty())
+        check(stats.error == null && stats.storageWarning == input.importWarning)
+        SqliteDriver.openReadWrite(base.resolve("spw.db")).use { connection ->
+            exec(connection, "CREATE TABLE Track (id TEXT, title TEXT, artist TEXT, album TEXT, albumArtist TEXT, duration INTEGER, path TEXT)")
+            exec(connection, "CREATE TABLE Listen (id TEXT, trackId TEXT, startTime INTEGER, duration INTEGER)")
+        }
+        StatsStore.initialize(PluginState.pluginPath)
+        val page = StatsStore.load()
+        check(page.error == null && page.storageWarning == input.importWarning) { "Page warning: ${page.error}, ${page.storageWarning}" }
+        val target = Files.writeString(base.resolve("result.spwstats.gz"), "original")
+        kotlinx.coroutines.runBlocking {
+            check(!BackupService.exportWithConfirmation(target, stats) { warning ->
+                check(warning.contains("4 条"))
+                false
+            })
+            check(Files.readString(target) == "original")
+            check(runCatching {
+                BackupService.exportWithConfirmation(target, stats) {
+                    importRows(good)
+                    true
+                }
+            }.isFailure && Files.readString(target) == "original")
+            check(BackupService.exportWithConfirmation(target, stats) { true })
+        }
+        check(BackupCodec.read(target).events == input.events)
+        SqliteDriver.openReadOnly(path).use { connection ->
+            connection.createStatement().use { statement ->
+                statement.executeQuery("SELECT spans_json FROM imported_events WHERE batch_id = 1 AND event_id = 'damaged'").use {
+                    check(it.next() && it.getString(1) == "[[-1,6000]]")
+                }
+            }
+        }
+        repeat(3) { BackupService.undoImport(checkNotNull(BackupService.undoRevision())) }
+        check(BackupService.importedBundle().skippedImportRows == 3)
+        BackupService.undoImport(checkNotNull(BackupService.undoRevision()))
+        check(BackupService.importedBundle().skippedImportRows == 0)
     }
 
     if (includeConfigurationUndo) {
@@ -238,7 +579,7 @@ fun runPhaseOneStorage(work: Path, includeConfigurationUndo: Boolean) {
         }
     }
 
-    test("schema v2 cold rollups retain exact data and invalidate on changed inputs") {
+    test("cold rollups retain exact data and invalidate on changed inputs") {
         allowLibraryRead()
         val base = isolate(root, "rollups")
         Files.createDirectories(base)
@@ -289,7 +630,7 @@ fun runPhaseOneStorage(work: Path, includeConfigurationUndo: Boolean) {
                 restored.hourlyMillis.all { (day, hours) -> hours.contentEquals(original.hoursOn(day)) })
             SqliteDriver.openReadOnly(LocalStatsDb.databasePath()).use { connection ->
                 connection.createStatement().use { statement ->
-                    statement.executeQuery("PRAGMA user_version").use { rows -> check(rows.next() && rows.getInt(1) == 3) }
+                    statement.executeQuery("PRAGMA user_version").use { rows -> check(rows.next() && rows.getInt(1) == 6) }
                 }
             }
 

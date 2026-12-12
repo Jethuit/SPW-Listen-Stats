@@ -29,7 +29,8 @@ import kotlin.coroutines.CoroutineContext
 /** One enable session samples the local library on a single background coroutine. */
 internal class TrackFingerprintIndex(
     private val scope: CoroutineScope,
-    private val storageLock: Lock = ReentrantLock()
+    private val storageLock: Lock = ReentrantLock(),
+    private val waitForNextScan: suspend (Long) -> Unit = { delay(it) }
 ) {
     private var scanner: Job? = null
     @Volatile private var permitted: (() -> Boolean)? = null
@@ -66,6 +67,7 @@ internal class TrackFingerprintIndex(
         permitted = allowed
         scanner = scope.launch(Dispatchers.IO) {
             var warned = false
+            var stableRounds = 0
             try {
                 while (isActive) {
                     val path = if (allowed()) hostPath() else null
@@ -82,7 +84,10 @@ internal class TrackFingerprintIndex(
                     ensureActive()
                     val retained = published?.takeIf { !it.cachedOnly && it.token == next?.token && it.filesUnchanged() }
                     published = if (allowed() && hostPath() == path) retained ?: next else null
-                    delay(REFRESH_INTERVAL_MS)
+                    stableRounds = if (retained != null && published === retained) {
+                        (stableRounds + 1).coerceAtMost(SCAN_INTERVALS_MS.lastIndex)
+                    } else 0
+                    waitForNextScan(SCAN_INTERVALS_MS[stableRounds])
                 }
             } finally {
                 published = null
@@ -247,7 +252,7 @@ internal class TrackFingerprintIndex(
     }
 
     companion object {
-        private const val REFRESH_INTERVAL_MS = 30_000L
+        private val SCAN_INTERVALS_MS = longArrayOf(30_000, 30_000, 60_000, 120_000, 240_000, 300_000)
         private const val WRITE_BATCH_SIZE = 128
         private const val PERMISSION_CHECK_INTERVAL = 128
         private val retainedAudioExtensions = setOf(

@@ -87,8 +87,14 @@ object StatsHostState {
 
     /** Forced teardown removes the page; no navigation is queued for later replay. */
     fun close() {
-        presenter?.dismissTopDialog?.invoke()
-        dispatch(Event.Stop)
+        // The EDT may run after PF4J has unloaded the plugin. Use only the existing
+        // navigation state, without loading a new event or an animation class.
+        try {
+            presenter?.dismissTopDialog?.invoke()
+        } finally {
+            StatsNavigationHooks.clearForwardReturn()
+            navigation = navigation.stopped()
+        }
     }
 
     fun consumeBack(): Boolean {

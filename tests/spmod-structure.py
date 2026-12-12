@@ -76,6 +76,10 @@ def main() -> None:
         assert groups, 'missing shared configuration groups'
         items = [p for group in groups for p in group['preferences']]
         assert all(p.get('key') != 'dailyHighHours' for p in items), 'removed heatmap setting still exposed'
+        data_buttons = {p['title']: p.get('on_click') for group in groups if group['title'] == '统计数据'
+                        for p in group['preferences']}
+        assert data_buttons['归档旧数据'] == PLUGIN_CLASS + '.archiveOldData'
+        assert data_buttons['归档旧安装包'] == PLUGIN_CLASS + '.archiveOldPackages'
         settings = {p['key']: p for p in items if 'key' in p}
         assert len(settings) == sum('key' in p for p in items), 'duplicate shared configuration keys'
         for key, kind, default in [('refreshIntervalSeconds', 'edittext', '5'),

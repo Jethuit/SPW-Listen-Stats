@@ -347,7 +347,8 @@ fun main(args: Array<String>) {
         Files.writeString(file, "not-a-uuid")
         val id = DataFiles.sourceId()
         check(UUID.fromString(id).toString() == id)
-        check(Files.readString(file).trim() == id)
+        check(LocalStatsDb.readMeta(file.parent, LocalStatsDb.META_SOURCE_ID) == id)
+        check(Files.readString(file) == "not-a-uuid")
     }
     println("$cases data regression cases passed")
 }

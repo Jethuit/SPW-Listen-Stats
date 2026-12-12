@@ -1,8 +1,7 @@
 package com.jethuit.spw.listenstats.updates
 
 import com.jethuit.spw.listenstats.PluginLog
-import com.jethuit.spw.listenstats.data.DataFiles
-import java.nio.file.Files
+import com.jethuit.spw.listenstats.data.JsonCache
 import java.nio.file.Path
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
@@ -24,13 +23,14 @@ data class UpdateNotice(
 /** Serialized checks shared by the automatic monitor and the About dialog. */
 class UpdateChecker(
     private val currentVersion: String,
-    private val stateFile: Path,
+    stateFile: Path?,
     private val enabled: () -> Boolean,
     private val fetch: () -> ReleaseLookup = GitHubReleases::fetch,
     private val clock: () -> Long = System::currentTimeMillis,
     private val changed: (UpdateNotice) -> Unit = {},
     private val notify: (GitHubRelease) -> Unit = {}
 ) {
+    private val state = JsonCache.updates(stateFile)
     private val mutex = Mutex()
     private var lastAttempt = 0L
     private var lastNotified: String? = null
@@ -40,8 +40,8 @@ class UpdateChecker(
 
     init {
         runCatching {
-            if (Files.isRegularFile(stateFile)) {
-                val data = Json.parseToJsonElement(Files.readString(stateFile)).jsonObject
+            state.read()?.let { text ->
+                val data = Json.parseToJsonElement(text).jsonObject
                 // Replace results cached by the development build that filtered releases by SPW series.
                 if ("hostSeries" in data) return@runCatching
                 lastAttempt = data["lastAttempt"]?.jsonPrimitive?.longOrNull?.coerceAtLeast(0) ?: 0L
@@ -118,7 +118,7 @@ class UpdateChecker(
 
     private fun persist() {
         runCatching {
-            DataFiles.writeAtomic(stateFile, buildJsonObject {
+            state.save(buildJsonObject {
                 put("lastAttempt", lastAttempt)
                 put("checkedAt", notice.checkedAt)
                 cachedTag?.let { put("lastRelease", it) }

@@ -146,6 +146,7 @@ internal class PlaybackTrackerSession : AutoCloseable {
         Thread(task, "ListenStats-Playback").apply { isDaemon = true }
     }
     private var active = false
+    @Volatile private var stopped = false
     private var accumulator = PlaybackAccumulator(::persistSession)
     private var lastSaveNano = 0L
     private var observationRevision = 0L
@@ -161,13 +162,14 @@ internal class PlaybackTrackerSession : AutoCloseable {
 
     fun initialize() = synchronized(lock) {
         check(!active && !executor.isShutdown)
-        LiveStore.load()
+        LiveStore.loadForPlayback()
         accumulator = PlaybackAccumulator(::persistSession) { track -> LiveStore.recoverOpen(track.id, deferSave = true) }
         lastSaveNano = System.nanoTime()
         active = true
     }
 
     override fun close() {
+        stopCallbacks()
         val wasActive = synchronized(lock) {
             val result = active
             active = false
@@ -182,8 +184,11 @@ internal class PlaybackTrackerSession : AutoCloseable {
         if (wasActive) LiveStore.save()
     }
 
+    /** Reject stale callbacks immediately, including a host lookup already in flight. */
+    fun stopCallbacks() { stopped = true }
+
     private fun enqueue(invalidateObservation: Boolean = false, action: () -> Unit) = synchronized(lock) {
-        if (!active) return@synchronized
+        if (!active || stopped) return@synchronized
         // Invalidate at callback receipt, not after an older, potentially blocked lookup.
         if (invalidateObservation) {
             observationRevision++
@@ -192,7 +197,7 @@ internal class PlaybackTrackerSession : AutoCloseable {
         try {
             executor.execute {
                 synchronized(lock) {
-                    if (!active) return@execute
+                    if (!active || stopped) return@execute
                     action()
                 }
             }
@@ -223,14 +228,14 @@ internal class PlaybackTrackerSession : AutoCloseable {
         val wall = System.currentTimeMillis()
         val nano = System.nanoTime()
         synchronized(lock) {
-            if (!active) return
+            if (!active || stopped) return
             val revision = observationRevision
             val serial = ++positionSerial
             val before = observedTrack
             try {
                 executor.execute {
                     if (!synchronized(lock) {
-                        if (!active) false
+                        if (!active || stopped) false
                         else if (revision != observationRevision || serial != positionSerial) {
                             accumulator.suspendSampling()
                             false
@@ -243,7 +248,7 @@ internal class PlaybackTrackerSession : AutoCloseable {
                         }
                     } catch (_: Exception) { null }
                     synchronized(lock) {
-                        if (!active) return@execute
+                        if (!active || stopped) return@execute
                         if (revision != observationRevision || serial != positionSerial ||
                             System.nanoTime() - nano > 3_000_000_000L) {
                             accumulator.suspendSampling()

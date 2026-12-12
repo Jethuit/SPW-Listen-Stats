@@ -3,7 +3,11 @@
 package com.jethuit.spw.listenstats
 
 import com.jethuit.spw.listenstats.data.CoverCache
+import com.jethuit.spw.listenstats.data.DataFiles
+import com.jethuit.spw.listenstats.data.HistoryArchive
 import com.jethuit.spw.listenstats.data.HostDatabase
+import com.jethuit.spw.listenstats.data.StatisticsStart
+import com.jethuit.spw.listenstats.data.JsonCache
 import com.jethuit.spw.listenstats.data.LiveStore
 import com.jethuit.spw.listenstats.data.PlaybackTrackerSession
 import com.jethuit.spw.listenstats.data.SqliteDriver
@@ -22,10 +26,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
-import java.util.concurrent.FutureTask
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
-import kotlin.coroutines.EmptyCoroutineContext
 import com.jethuit.spw.listenstats.ui.StatsNavigationHooks
 import com.jethuit.spw.listenstats.ui.StatsTitlebarEntry
 import com.jethuit.spw.listenstats.ui.StatsPageHook
@@ -45,14 +51,18 @@ import com.jethuit.spw.listenstats.ui.StatsSidebarEntry
 
 /** Owns the runtime from one successful enable through its matching disable. */
 internal class PluginSession private constructor(private val context: PluginContext) : AutoCloseable {
-    private val job = SupervisorJob()
+    // PF4J can close the class loader as soon as stop returns. Register the completion
+    // callback while enabled, so the worker never creates a coroutine during teardown.
+    private val workFinished = CountDownLatch(1)
+    private val job = SupervisorJob().also { it.invokeOnCompletion { workFinished.countDown() } }
+    private val hostDatabase = HostDatabase
     val scope = CoroutineScope(job + Dispatchers.Default)
     private val storageLock = ReentrantLock()
     private val uiStartup = CompletableDeferred<Unit>(job)
     val fingerprints = TrackFingerprintIndex(scope, storageLock)
 
     val snapshotPreload = StatsSnapshotPreload(
-        StatsSnapshotSession(::readStatistics, job), scope, preloadAfter = uiStartup,
+        StatsSnapshotSession(::readStatistics, job), scope, initialize = {}, preloadAfter = uiStartup,
         prepareFirstRead = { fingerprints.prepareCached(StatsStore::hostPath, StatsStore::hasLibraryAccess) }
     )
     val entryPlacement = EntryPlacementSession(scope)
@@ -61,17 +71,17 @@ internal class PluginSession private constructor(private val context: PluginCont
     val covers = CoverCache(scope)
     val playback = PlaybackTrackerSession()
     private var integration: HostUiIntegration? = null
+    private val stopRequested = CountDownLatch(1)
+    private val storageFinished = CountDownLatch(1)
+    private val storageTask = Runnable { runStorageSession() }
 
     private fun readStatistics() = storageLock.withLock {
         job.ensureActive()
         StatsStore.load()
     }
 
-    private fun open() {
-        UiPerformanceProbe.mark("plugin_start")
-        PluginLog.info("start plugin ${context.pluginVersion} for SPW ${context.spwVersion}")
-        StatsStore.initialize(context.pluginPath)
-        playback.initialize()
+    private fun startUi(prepared: HostUiIntegration) {
+        integration = prepared
         snapshotPreload.start()
         scope.launch {
             snapshotPreload.awaitInitialRead()
@@ -79,8 +89,13 @@ internal class PluginSession private constructor(private val context: PluginCont
         }
         entryPlacement.start()
         UiPerformanceProbe.mark("plugin_preload_started")
+        prepared.start()
+        updates.start()
+    }
+
+    private fun prepareIntegration(): HostUiIntegration {
         val host = WorkshopApi.instance.javaClass
-        integration = HostUiIntegration(
+        return HostUiIntegration(
             source = {
                 checkUiPermission()
                 val compatibility = HostUiCompatibility.check(context.spwVersion, javaClass.classLoader, host.classLoader)
@@ -123,8 +138,7 @@ internal class PluginSession private constructor(private val context: PluginCont
                     PluginLog.info("Host UI discovery: $status")
                 }
             }
-        ).also { it.start() }
-        updates.start()
+        )
     }
 
     private fun checkUiPermission() {
@@ -221,79 +235,139 @@ internal class PluginSession private constructor(private val context: PluginCont
     }
 
     override fun close(): Unit = synchronized(lifecycleLock) {
-        if (current !== this) return@synchronized
+        if (requested !== this) return@synchronized
+        requested = null
+        current = null
+        playback.stopCallbacks()
         try {
             statsViewModel.close()
         } finally {
-            current = null
             job.cancel()
             try {
                 entryPlacement.close()
                 integration?.close()
             } finally {
                 try {
-                    playback.close()
+                    covers.close()
+                    PluginState.discoveryStatus = "stopped"
+                    PluginState.uiCompatibilityWarning = null
+                    PluginState.statisticsFirstDrawAt = null
                 } finally {
-                    try {
-                        retireStorage()
-                    } finally {
-                        covers.close()
-                        PluginState.discoveryStatus = "stopped"
-                        PluginState.uiCompatibilityWarning = null
-                        PluginState.statisticsFirstDrawAt = null
-                    }
+                    stopRequested.countDown()
+                    storageWorker.remove(storageTask)
                 }
             }
         }
     }
 
-    private fun retireStorage() {
-        if (storageLock.tryLock()) {
-            try { closeStorage() } finally { storageLock.unlock() }
-            return
+    // Only the background owner takes this monitor. Interning also orders two plugin
+    // class loaders during a hot reload in the same JVM.
+    private fun runStorageSession(): Unit = synchronized("com.jethuit.spw.listenstats.storage-owner".intern()) {
+        if (!job.isActive) return@synchronized
+        val runtime = Runtime.getRuntime()
+        val shutdown = Thread({
+            stopRequested.countDown()
+            storageFinished.await(3, TimeUnit.SECONDS)
+        }, "ListenStats-Shutdown")
+        try {
+            runtime.addShutdownHook(shutdown)
+        } catch (_: IllegalStateException) {
+            return@synchronized // JVM shutdown began before this session acquired storage.
         }
-        // A canceled read may still be unwinding synchronous SQLite/merge code.
-        // A subsequent enable waits for this release without making disable wait.
-        val pending = FutureTask<Unit> {
-            try { storageLock.withLock { closeStorage() } }
-            catch (failure: Throwable) {
-                PluginLog.error("Deferred statistics storage cleanup failed", failure)
-                throw failure
+        try {
+            open()
+            stopRequested.await()
+        } catch (failure: Throwable) {
+            PluginLog.error("starting statistics session failed", failure)
+            if (job.isActive) runCatching {
+                WorkshopApi.ui.toast("听歌统计启动失败，请查看诊断日志", WorkshopApi.Ui.ToastType.Warning)
+            }
+        } finally {
+            try {
+                try { close() } finally { finishStorage() }
+            } catch (failure: LinkageError) {
+                PluginLog.error("plugin unloaded during cleanup; check the last recording", failure)
+            } catch (failure: Exception) {
+                PluginLog.error("statistics session cleanup failed; check the last recording", failure)
+            } finally {
+                storageFinished.countDown()
+                try { runtime.removeShutdownHook(shutdown) } catch (_: IllegalStateException) { }
             }
         }
-        pendingStorageRelease = pending
-        Dispatchers.IO.dispatch(EmptyCoroutineContext, pending)
+    }
+
+    private fun open() {
+        PluginState.pluginPath = context.pluginPath
+        PluginState.pluginId = context.pluginId
+        PluginState.spwVersion = context.spwVersion
+        PluginState.pluginVersion = context.pluginVersion
+        UiPerformanceProbe.mark("plugin_start")
+        PluginLog.info("start plugin ${context.pluginVersion} for SPW ${context.spwVersion}")
+        StatsStore.initialize(context.pluginPath)
+        // Initialize the host config before playback can assign a local identity.
+        Prefs.initialize()
+        DataFiles.initializeIdentity()
+        HistoryArchive.removeEmptyBackupFolder()
+        // UI discovery may be disabled by host permissions.
+        JsonCache.hostTargets().migrateIfPresent()
+        runCatching { StatisticsStart.inspect() }
+            .onFailure { PluginLog.error("statistics boundary unavailable", it) }
+        playback.initialize()
+        if (!job.isActive || stopRequested.count == 0L) return
+        val prepared = prepareIntegration()
+        synchronized(lifecycleLock) {
+            if (requested === this && stopRequested.count != 0L) {
+                current = this
+                startUi(prepared)
+            } else prepared.close()
+        }
+    }
+
+    private fun finishStorage() {
+        try {
+            try { playback.close() } finally {
+                // Canceled statistics reads and backup operations may still be using JDBC.
+                workFinished.await()
+                flushPendingSessions()
+            }
+        } finally {
+            closeStorage()
+        }
+    }
+
+    private fun flushPendingSessions() {
+        var retryMillis = 250L
+        while (LiveStore.needsFinalSave()) {
+            LiveStore.save()
+            if (LiveStore.needsFinalSave()) {
+                Thread.sleep(retryMillis)
+                retryMillis = (retryMillis * 2).coerceAtMost(30_000L)
+            }
+        }
     }
 
     private fun closeStorage() {
         try { LiveStore.close() }
         finally {
-            try { HostDatabase.close() }
+            try { hostDatabase.close() }
             finally { SqliteDriver.close() }
         }
     }
 
     companion object {
         private val lifecycleLock = Any()
-        private var pendingStorageRelease: FutureTask<Unit>? = null
+        private val storageWorker = ThreadPoolExecutor(0, 1, 0L, TimeUnit.MILLISECONDS,
+            LinkedBlockingQueue<Runnable>(), Thread.ofVirtual().name("ListenStats-Lifecycle").factory())
+        private var requested: PluginSession? = null
+        fun isStarting(): Boolean = synchronized(lifecycleLock) { requested != null && current == null }
         @Volatile var current: PluginSession? = null
             private set
 
         fun start(context: PluginContext): PluginSession = synchronized(lifecycleLock) {
-            current?.close()
-            pendingStorageRelease?.get()
-            pendingStorageRelease = null
-            PluginState.pluginPath = context.pluginPath
-            PluginState.pluginId = context.pluginId
-            PluginState.spwVersion = context.spwVersion
-            PluginState.pluginVersion = context.pluginVersion
+            requested?.close()
             PluginSession(context).also { opened ->
-                current = opened
-                try { opened.open() }
-                catch (failure: Throwable) {
-                    runCatching { opened.close() }.exceptionOrNull()?.let(failure::addSuppressed)
-                    throw failure
-                }
+                requested = opened
+                storageWorker.execute(opened.storageTask)
             }
         }
     }

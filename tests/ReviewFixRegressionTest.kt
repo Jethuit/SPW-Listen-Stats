@@ -90,11 +90,14 @@ fun main(args: Array<String>) {
     }
     test("diagnostic output follows the plugin directory, including Unicode paths") {
         isolate(root, "诊断目录")
+        val oldLog = Files.createDirectories(DataFiles.directory()).resolve("status.log")
+        Files.writeString(oldLog, "previous entries\n")
         val file = com.jethuit.spw.listenstats.PluginLog.diagnostics("test snapshot; no track titles")!!
-        check(file.toPath().parent == DataFiles.directory())
+        check(file.toPath().parent == DataFiles.directory().resolve("logs"))
+        check(Files.notExists(oldLog) && Files.readString(file.toPath()).startsWith("previous entries"))
         check(Files.readString(file.toPath()).contains("DIAGNOSTICS test snapshot"))
     }
-    test("single-pass merge preserves event union and detects changed imported files") {
+    test("single-pass merge keeps migrated events when the legacy backup changes") {
         isolate(root, "single-pass")
         val imported = ListeningEvent("imported", song, listOf(ListeningSpan(T, 7_000)))
         val file = DataFiles.directory().resolve("imported.json")
@@ -105,9 +108,10 @@ fun main(args: Array<String>) {
         check(BackupService.mergeWithLive(StatsData.empty()).events == a.events)
         Files.writeString(file, BackupCodec.encode(BackupBundle(listOf(imported.copy(id = "changed-event",
             spans = listOf(ListeningSpan(T, 8_000)))))))
-        check(BackupService.mergeWithLive(StatsData.empty()).dailyMillis.values.sum() == 8_000L)
+        check(BackupService.mergeWithLive(StatsData.empty()).events == a.events)
         Files.writeString(file, "broken")
-        check(BackupService.mergeWithLive(StatsData.empty()).error != null)
+        val after = BackupService.mergeWithLive(StatsData.empty())
+        check(after.error == null && after.events == a.events)
     }
     test("resuming the same track only needs one timing baseline and keeps transition isolation") {
         isolate(root, "resume")
