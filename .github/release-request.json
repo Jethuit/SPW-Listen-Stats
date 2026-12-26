@@ -1,12 +1,12 @@
 {
-  "version": "1.1.0",
+  "version": "1.2.0",
   "package_blob_shas": [
-    "621c50dc6e1f0b04505737e11a512f6b513af2c5",
-    "7026dff74f3bb99016a663df150bf7ada6a46d37",
-    "3766338764e5936c599aaf720aa7bcdb368567b2",
-    "b5314d007879749cf20dce512af7383d22307cb4",
-    "f233786ccc797eaeb431287e547a5e0622ad53d6"
+    "236b63e0f2ea8a231d346a0c9685ae4d4cc4bed2",
+    "42f8cbb9fdfe299cba445facc9861ac94038d7aa",
+    "f326f0064abac4bc52c453e043b9ea459ac501b8",
+    "16f3420f7ce867585ce99f3ed633cc4407355fef",
+    "b5610109a6bc33a5f83a615c42c5ba4940bb032f"
   ],
-  "package_sha256": "e9a6f4097f551265b1ae4aff5ce7572dda5bb764ef368b3e1a1ddf22c152ae06",
-  "package_size": 18409359
+  "package_sha256": "b83bb35a7c050f744d27a97a6f9693826efdfb164f690184259a40ee675141d4",
+  "package_size": 18432557
 }
