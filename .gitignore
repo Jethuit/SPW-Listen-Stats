@@ -1,18 +1,66 @@
+# 本机工具、编辑器和系统文件
 /.codex/
 .references/
 .tools/
+.idea/
+*.iml
+/local.properties
+.env
+.env.local
+.env.*.local
+AGENTS.md
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# 构建缓存、安装包和本地宿主文件
 .gradle/
 .kotlin/
 **/build/
 node_modules/
-.idea/
-*.log
+__pycache__/
+*.pyc
+*.class
 *.spmod
+spw-host*.jar
+ffmpeg-x64.dll
+/Salt Player for Windows/
+
+# 播放器数据、诊断日志和私人备份
+*.log
+*.log.[0-9]*
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.spwstats.gz
+*.spwreport.gz
+spw-listen-stats-*.json
+com.jethuit.spw.listenstats/
+migration-backups/
+.spw-archive-*/
+/config.json
+host-targets-v*.json
+live-sessions.json
+imported.json
+imported.previous*.json
+source-id.txt
+source-id.backup.txt
+statistics-start.txt
+statistics-start.txt.bak
+update-check.json
+
+# 本地预览、测试音频和旧版更新提醒演示
 preview/ai_studio_code*.html
 preview/navigation-motion/
 /preview/salt-ui-dev.*/
+/preview/features/screenshots/native-details/
 /tests/*.m4a
-__pycache__/
-*.pyc
-.DS_Store
-AGENTS.md
+/tests/build-update-reminder-demo.py
+/docs/UPDATE_REMINDER_TESTING.md
+
+# 已停用的截图，保留 README 使用的版本和后续新增的截图
+/docs/screenshots/overview-light.png
+/docs/screenshots/v0.1.0/
+/docs/screenshots/v0.1.2/
+/docs/screenshots/v0.1.5/
