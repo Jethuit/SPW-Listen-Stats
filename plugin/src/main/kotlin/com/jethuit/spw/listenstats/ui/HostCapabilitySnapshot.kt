@@ -14,6 +14,13 @@ internal data class HostCapabilitySnapshot(
     fun diagnosticText(): String = listOf(
         "hostUiDiscovery=$discovery; hostUiTargets=${targets ?: "unavailable"}",
         "hostCapabilityWarnings=$warnings",
+        "entryIsolationRegistered=${"entry-isolation" in PluginState.registeredHooks}",
+        "pageTransition=" + when {
+            targets == null -> "inactive"
+            "page-transition" in PluginState.registeredHooks -> "native"
+            "page" in PluginState.registeredHooks -> "layer fade"
+            else -> "inactive"
+        },
         songPlayback,
         "queueNotification=$queueNotification",
         glass
@@ -23,10 +30,11 @@ internal data class HostCapabilitySnapshot(
         fun capture(bridge: HostUiBridge? = HostUiRuntime.current, discovery: String = PluginState.discoveryStatus): HostCapabilitySnapshot {
             val prepared = bridge?.queueNotifications
             val queueWarning = bridge?.targets?.queueNotificationWarning
+            val registrationFailure = bridge?.registrationFailures?.get("queue-notification")
             val queue = when {
                 bridge == null -> "inactive"
                 prepared != null && QueueNotificationHooks.isRegistered(prepared) -> "registered"
-                bridge.queueRegistrationFailure != null -> "unavailable(${bridge.queueRegistrationFailure}); fallback=native"
+                registrationFailure != null -> "unavailable($registrationFailure); fallback=native"
                 prepared != null -> "prepared"
                 else -> {
                     val reason = queueWarning ?: bridge.warnings.firstOrNull { it.startsWith("queue notification reflection:") }

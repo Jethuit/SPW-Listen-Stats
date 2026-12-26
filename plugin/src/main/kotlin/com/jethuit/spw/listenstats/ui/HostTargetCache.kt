@@ -54,7 +54,7 @@ open class HostTargetCache(file: Path?, val pluginVersion: String) {
             HostThemeTargets(method(theme[0]), method(theme[1])), emptyList(),
             sidebar?.let { HostSidebarTargets(site(it[0]), method(it[1]), method(it[2]), site(it[3])) },
             queue?.let { QueueNotificationTarget(method(it[0]), field(it[1]), method(it[2])) },
-            queueWarning)
+            queueWarning, data["entryContent"]?.let(::site), data.getValue("forwardFadeIn").jsonPrimitive.boolean)
     }
     /** Serialize off EDT. The caller guards only the final atomic publication. */
     open fun prepare(identity: Identity, targets: HostUiTargets): String {
@@ -69,11 +69,13 @@ open class HostTargetCache(file: Path?, val pluginVersion: String) {
             put("format", FORMAT); put("plugin", pluginVersion); put("path", identity.realPath); put("sha256", identity.digest)
             put("targets", buildJsonObject {
                 put("page", site(targets.page)); put("layer", site(targets.layer))
+                targets.entryContent?.let { put("entryContent", site(it)) }
                 put("navigation", buildJsonArray {
                     add(field(nav.stack)); add(field(nav.local)); add(method(nav.navigate)); add(method(nav.replace))
                     add(method(nav.forward)); add(method(nav.back)); add(field(nav.player)); add(method(nav.expanded)); add(method(nav.dialog))
                 })
                 put("transitions", buildJsonArray { targets.transitions.forEach { add(method(it)) } })
+                put("forwardFadeIn", targets.forwardFadeIn)
                 put("caption", buildJsonArray { add(site(caption.entry)); add(method(caption.control)) })
                 put("theme", buildJsonArray { add(method(theme.configs)); add(method(theme.dark)) })
                 put("sidebar", targets.sidebar?.let { value -> buildJsonArray {
@@ -89,5 +91,5 @@ open class HostTargetCache(file: Path?, val pluginVersion: String) {
 
     fun publish(text: String) = state.save(text)
 
-    companion object { const val FORMAT = 4 }
+    companion object { const val FORMAT = 7 }
 }

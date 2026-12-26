@@ -51,7 +51,6 @@ private fun checkNavigationGuards() {
     TestNavigationRegistration().use { registration ->
         val presenter = StatsHostState.attachPresenter()
         try {
-            StatsHostState.setAnimationsEnabled(false)
             StatsHostState.open()
             val rejection = TestNavigationRegistration.Entry("navigate", object : MethodHook(80) {
                 override fun before(call: MethodHookParam) { call.setResult(null) }
@@ -61,14 +60,17 @@ private fun checkNavigationGuards() {
             check(StatsHostState.visible && !StatsHostState.closing)
             registration.extra.remove(rejection)
             registration.dispatch("navigate", arrayOf("accepted"))
+            check(StatsHostState.navigating)
+            StatsHostState.finishClose(StatsHostState.closeTicket)
             check(!StatsHostState.visible)
             StatsHostState.open()
             registration.host.overlayOpen = true
             registration.dispatch("back") { registration.host.overlayOpen = false }
             check(StatsHostState.visible && !StatsHostState.closing)
             registration.dispatch("back") { error("Statistics back popped native history") }
+            check(StatsHostState.closing && !StatsHostState.navigating)
+            StatsHostState.finishClose(StatsHostState.closeTicket)
             check(!StatsHostState.visible)
-            StatsHostState.setAnimationsEnabled(true)
             var deferred: Array<Any?>? = null
             var hold = true
             registration.extra += TestNavigationRegistration.Entry("navigate", object : MethodHook(80) {
@@ -84,7 +86,7 @@ private fun checkNavigationGuards() {
             hold = false
             registration.dispatch("navigate", deferred!!)
             check(!StatsHostState.visible) { "Same-route navigation did not invalidate the older deferred open" }
-        } finally { presenter.close(); StatsHostState.setAnimationsEnabled(true) }
+        } finally { presenter.close() }
     }
     val native = TestNativeNavigator()
     val dialogs = Class.forName("com.xuncorp.voxzen.ui.navigation.ScreenRouteKt")
@@ -109,7 +111,7 @@ private fun checkNavigationGuards() {
         }, net.bytebuddy.jar.asm.ClassReader.SKIP_DEBUG or net.bytebuddy.jar.asm.ClassReader.SKIP_FRAMES)
     }
     check(playerCalls == listOf("\u0528"))
-    println("PASS disabled animation respects rejected navigation; native overlays get back priority; stale same-route opens stay canceled")
+    println("PASS only accepted navigation starts an exit; native overlays get back priority; stale same-route opens stay canceled")
 }
 
 /** Try a distinct plugin page with Navigation3, then pass its key to the real 1.19.3 Navigator. */
@@ -290,7 +292,6 @@ private fun checkConfigurationEntry() {
             }
         }
         try {
-            StatsHostState.setAnimationsEnabled(false)
             StatsHostState.open()
             val guard = TestNavigationRegistration.Entry("navigate", object : MethodHook(80) {
                 override fun before(call: MethodHookParam) { call.setResult(null) }
@@ -343,6 +344,10 @@ private fun checkNativeForwardMotion() {
         check(call.result === original) { "Explicit return's native transition was changed" }
         StatsHostState.open()
         StatsHostState.requestNavigation()
+        call.isOriginalSkipped = true
+        hook.after(call)
+        check(call.result === original) { "Overrode a transition already claimed by another plugin" }
+        call.isOriginalSkipped = false
         hook.after(call)
         val adapted = call.result as ContentTransform
         check(adapted !== original && adapted.targetContentEnter === original.targetContentEnter &&
@@ -360,7 +365,6 @@ private fun checkRapidPluginSwitches() {
         val guard = LyricsGuard(registration).apply { active = false }
         registration.extra += TestNavigationRegistration.Entry("navigate", guard)
         val presenter = StatsHostState.attachPresenter()
-        StatsHostState.setAnimationsEnabled(true)
         try {
             repeat(8) {
                 StatsHostState.open()
@@ -431,7 +435,6 @@ private fun checkRapidPluginSwitches() {
             println("PASS latest plugin entry replaces earlier navigation; teardown cancels unfinished exit")
         } finally {
             presenter.close()
-            StatsHostState.setAnimationsEnabled(true)
         }
     }
 }
@@ -441,7 +444,6 @@ private fun checkExitNavigation() {
     val registration = TestNavigationRegistration()
     val host = registration.host
     val presenter = StatsHostState.attachPresenter()
-    StatsHostState.setAnimationsEnabled(true)
     try {
         val songs = host.currentRoute
         val albums = Class.forName("com.xuncorp.voxzen.ui.navigation.ScreenRoute\$Album")
@@ -500,12 +502,12 @@ private fun checkExitNavigation() {
         check(host.originalCalls == 5 && StatsHostState.closing && !StatsHostState.revealHostOnExit)
         StatsHostState.finishClose(StatsHostState.closeTicket)
 
-        StatsHostState.setAnimationsEnabled(false)
         StatsHostState.open()
         registration.dispatch("forward") { check(StatsHostState.visible); host.advanceRoute() }
+        check(StatsHostState.navigating)
+        StatsHostState.finishClose(StatsHostState.closeTicket)
         check(!StatsHostState.visible)
         check(host.originalCalls == 6 && !StatsHostState.closing)
-        StatsHostState.setAnimationsEnabled(true)
         StatsHostState.open()
         registration.dispatch("navigate", arrayOf("after-disable"))
         val disabled = StatsHostState.closeTicket
@@ -517,7 +519,6 @@ private fun checkExitNavigation() {
     } finally {
         presenter.close()
         registration.close()
-        StatsHostState.setAnimationsEnabled(true)
     }
 }
 
@@ -641,15 +642,15 @@ private fun checkStatisticsDialogBackPriority() {
 }
 
 private fun checkStatisticsForwardRestore() {
-    for (animated in listOf(false, true)) TestNavigationRegistration().use { registration ->
-        val presenter = StatsHostState.attachPresenter()
+    for (mounted in listOf(false, true)) TestNavigationRegistration().use { registration ->
+        val presenter = if (mounted) StatsHostState.attachPresenter() else null
         try {
-            StatsHostState.setAnimationsEnabled(animated)
             repeat(3) {
                 StatsHostState.open()
                 val before = registration.host.pages.toList()
                 val calls = registration.host.originalCalls
                 registration.dispatch("back") { error("Statistics return changed host history") }
+                check(StatsHostState.closing == mounted)
                 val oldExit = StatsHostState.closeTicket
                 registration.dispatch("forward") { error("Statistics restoration consumed native forward history") }
                 check(StatsHostState.visible && !StatsHostState.closing)
@@ -658,9 +659,9 @@ private fun checkStatisticsForwardRestore() {
                 registration.dispatch("forward") // An empty native forward stack must not close the restored page.
                 check(StatsHostState.visible && !StatsHostState.closing)
             }
-        } finally { presenter.close(); StatsHostState.setAnimationsEnabled(true) }
+        } finally { presenter?.close() }
     }
-    println("PASS mouse back/forward restores statistics, reverses unfinished exits and ignores empty native forward, both animation modes")
+    println("PASS mouse back/forward restores statistics with or without a presenter and ignores empty native forward")
 
     TestNavigationRegistration().use { registration ->
         val host = registration.host

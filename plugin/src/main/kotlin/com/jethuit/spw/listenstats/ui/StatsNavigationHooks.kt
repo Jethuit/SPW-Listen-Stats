@@ -168,6 +168,7 @@ object StatsNavigationHooks {
                 val parameters = target.parameters
                 val sameRouteCalls = Collections.newSetFromMap(IdentityHashMap<MethodHookParam, Boolean>())
                 val forwardCalls = IdentityHashMap<MethodHookParam, ForwardObservation>()
+                val outgoingRoutes = IdentityHashMap<MethodHookParam, Any>()
                 handles += addHook(method, parameters, object : MethodHook(100) {
                     override fun before(call: MethodHookParam) {
                         if (binding != null && call.thisObject !== binding?.navigator) return
@@ -191,6 +192,9 @@ object StatsNavigationHooks {
                         if (target != targets.navigate || requestOf(call.args.firstOrNull()) == null) {
                             StatsHostState.dispatch(Event.CancelOpen)
                             val host = binding
+                            if (StatsHostState.visible && host != null) {
+                                host.currentRoute()?.let { outgoingRoutes[call] = it }
+                            }
                             val sameRoute = target == targets.navigate && host != null &&
                                 call.thisObject === host.navigator && call.args.firstOrNull() == host.currentRoute()
                             if (sameRoute) {
@@ -206,6 +210,7 @@ object StatsNavigationHooks {
                         // The native incoming page covers statistics as it fades in place.
                         val sameRoute = sameRouteCalls.remove(call)
                         val previous = forwardCalls.remove(call)
+                        val outgoing = outgoingRoutes.remove(call)
                         if (!call.isOriginalSkipped && call.throwable == null &&
                             (binding == null || call.thisObject === binding?.navigator)) {
                             // Native forward may legitimately do nothing. It must not close the overlay.
@@ -214,9 +219,12 @@ object StatsNavigationHooks {
                                 previous.host.hostHandlesBack() == previous.overlay &&
                                 sameHistory(previous.history, previous.host.forwardHistory())))
                             if (!unchangedForward) {
+                                val destination = if (outgoing != null) binding?.currentRoute?.invoke() else null
                                 StatsHostState.requestNavigation(
                                     nativeTransition = !sameRoute,
-                                    preserveForward = target == targets.forward
+                                    preserveForward = target == targets.forward,
+                                    outgoingRoute = outgoing,
+                                    destination = destination
                                 )
                             }
                         }

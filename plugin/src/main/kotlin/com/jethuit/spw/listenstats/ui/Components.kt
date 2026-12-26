@@ -41,6 +41,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -660,7 +661,7 @@ fun StatsTooltip(data: TooltipData?, positionProvider: PopupPositionProvider? = 
 }
 
 @Composable
-private fun FloatingGlassContainer(
+internal fun FloatingGlassContainer(
     cornerRadius: Dp,
     fallbackColor: Color,
     fallbackBorder: BorderStroke?,
@@ -676,16 +677,16 @@ private fun FloatingGlassContainer(
     if (glassSource != null && shape != null) {
         val colors = LocalStatsColors.current
         val borderColor = if (isTooltip) colors.tooltipText.copy(alpha = 0.06f) else null
-        val shadow = if (isTooltip) {
-            Modifier
-        } else {
-            HostSaltGlass.menuShadow(shape, colors.isDark, LocalGraphicsContext.current)
-                ?: Modifier.shadow(fallbackShadow, shape, clip = false)
-        }
         Box(modifier) {
-            // The host's dark glass tone filter should affect only the backdrop.
-            Box(Modifier.matchParentSize().then(shadow).hostGlass(glassSource, shape, borderColor))
-            content()
+            if (!isTooltip) {
+                val shadow = HostSaltGlass.menuShadow(shape, colors.isDark, LocalGraphicsContext.current)
+                    ?: Modifier.shadow(fallbackShadow, shape, clip = false)
+                Box(Modifier.matchParentSize().then(shadow))
+            }
+            // Constrain the backdrop's expanded sampling area to the same outline as the menu.
+            // Keep text out of the glass tone filter and the shadow outside both clips.
+            Box(Modifier.matchParentSize().clip(shape).hostGlass(glassSource, shape, borderColor))
+            Box(Modifier.clip(shape)) { content() }
         }
     } else {
         Surface(

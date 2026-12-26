@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composer
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.ImageComposeScene
@@ -21,6 +22,7 @@ import com.jethuit.spw.listenstats.data.StatsSnapshotSession
 import com.jethuit.spw.listenstats.data.StatsSnapshots
 import com.jethuit.spw.listenstats.data.TrackMeta
 import com.jethuit.spw.listenstats.ui.DarkStatsColors
+import com.jethuit.spw.listenstats.ui.FloatingGlassContainer
 import com.jethuit.spw.listenstats.ui.HostAppearance
 import com.jethuit.spw.listenstats.ui.HostBytecodeIndex
 import com.jethuit.spw.listenstats.ui.HostCapabilitySnapshot
@@ -136,6 +138,9 @@ private fun checkGlassTooltip() {
                 Box(Modifier.fillMaxSize().then(source)) {
                     StatsTooltip(TooltipData("Fixture", "听歌时长", "1分钟", 60f, 60f))
                 }
+                FloatingGlassContainer(9.dp, DarkStatsColors.background, null, 4.dp) {
+                    Box(Modifier.size(96.dp, 190.dp))
+                }
             }
         }
         try {
@@ -144,7 +149,7 @@ private fun checkGlassTooltip() {
             scene.close()
         }
     }
-    println("PASS host glass drawing modifiers and tooltip offscreen rendering")
+    println("PASS host glass drawing modifiers, dropdown surface and tooltip offscreen rendering")
 }
 
 private suspend fun checkFirstDraw() {

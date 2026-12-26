@@ -23,8 +23,11 @@ public final class TitlebarHookProbe {
             .filter(m -> Modifier.isPublic(m.getModifiers()) && Arrays.equals(m.getParameterTypes(),
                 new Class<?>[] {String.class, String.class, String.class, List.class}))
             .findFirst().orElseThrow();
-        for (var site : List.of(targets.getCaption().getEntry(), targets.getLayer(), targets.getPage(),
-                targets.getSidebar().getEntry(), targets.getSidebar().getStyle())) {
+        var sites = new ArrayList<>(List.of(targets.getCaption().getEntry(), targets.getLayer(), targets.getPage(),
+                targets.getSidebar().getEntry(), targets.getSidebar().getStyle()));
+        if (targets.getEntryContent() != null) sites.add(targets.getEntryContent());
+        else if (args[0].equals("1.21.0")) throw new AssertionError("Missing SPW entry decorator");
+        for (var site : sites) {
             var signature = site.getTarget().getJvmParameterNames();
             var parameters = signature.subList(0, signature.size() - (site == targets.getLayer() ? 3 : 2));
             try {
@@ -38,6 +41,8 @@ public final class TitlebarHookProbe {
         System.out.println("PASS navigator/back overlay, three desktop transforms and reactive theme signatures");
         System.out.println("PASS native sidebar route accessor resolves at one lazy-item call site");
         System.out.println("PASS sidebar-only style provider resolves without a default-parameter mask");
+        if (targets.getEntryContent() != null)
+            System.out.println("PASS native entry content resolves only inside SPW's state holder");
         System.out.println("LIMIT: no live hook installation, AOT, DWM or real plugin coexistence exercised");
     }
 }

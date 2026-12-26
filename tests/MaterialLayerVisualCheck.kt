@@ -15,6 +15,7 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import com.jethuit.spw.listenstats.PluginState
 import com.jethuit.spw.listenstats.ui.*
 import com.jethuit.spw.listenstats.data.StatsData
 import com.moriafly.salt.ui.SaltTheme
@@ -112,7 +113,6 @@ private fun checkMaterialEntrance(targets: HostUiTargets, output: Path) {
             lateinit var presenter: AutoCloseable
             SwingUtilities.invokeAndWait {
                 StatsHostState.close()
-                StatsHostState.setAnimationsEnabled(true)
                 presenter = StatsHostState.attachPresenter()
                 scene = ImageComposeScene(400, 300, density = Density(density)) {
                     Box(Modifier.fillMaxSize().drawWith { drawRect(Color(0xFF276B56)) }) {
@@ -157,17 +157,19 @@ private fun checkMaterialEntrance(targets: HostUiTargets, output: Path) {
                 SwingUtilities.invokeAndWait { StatsHostState.open() }
                 var uncoveredFrames = 0
                 var overlappingFrames = 0
+                var blendedEdges = 0
                 var observedEdges = 0
                 var lastImage: java.awt.image.BufferedImage? = null
                 repeat(90) { index ->
                     if (index == 3) SwingUtilities.invokeAndWait { loaded = true }
                     val image = frame()
                     lastImage = image
-                    val edge = (0 until image.height).firstOrNull {
-                        image.getRGB(200, it) and 0xffffff == 0xffffff
-                    }
+                    // The white stripe now blends with the old page while sliding in.
+                    val background = image.getRGB(200, image.height - 1)
+                    val edge = (0 until image.height).firstOrNull { image.getRGB(200, it) != background }
                     if (edge != null) {
                         observedEdges++
+                        if (image.getRGB(200, edge) and 0xffffff != 0xffffff) blendedEdges++
                         if (edge > 4 && edge + 3 < image.height) {
                             val above = image.getRGB(200, edge - 3) and 0xffffff
                             val below = image.getRGB(200, edge + 3) and 0xffffff
@@ -186,6 +188,7 @@ private fun checkMaterialEntrance(targets: HostUiTargets, output: Path) {
                 check(entrancesCompleted == 1) { "Entrance completion must be delivered once after the spring" }
                 check(observedEdges > 20 && uncoveredFrames > 0) { "Entrance no longer slides over a fading uncovered host" }
                 check(overlappingFrames > 0) { "Native entrance overlap was lost" }
+                if (targets.forwardFadeIn) check(blendedEdges > 3) { "Statistics entered at full opacity" }
                 check(lastImage!!.getRGB(200, 250) and 0xffffff == 0x276B56) { "Old host remains visible after entrance" }
                 SwingUtilities.invokeAndWait {
                     scene.sendPointerEvent(PointerEventType.Press, Offset(200f, 150f))
@@ -266,6 +269,27 @@ private fun checkHeatmapExitInput() {
 
 /** New content sits above the stationary outgoing page, rather than waiting for a pop. */
 private fun checkForwardCover(output: Path) {
+    val originalHooks = PluginState.registeredHooks
+    val entries = HostUiRuntime.require().entryContent
+    data class Album(val id: Int)
+    val originalAlbum = Album(1)
+    val album = originalAlbum.copy()
+    val songs = Any()
+    var overlap by mutableStateOf(false)
+    fun entryCall(route: Any, color: Color, width: Int): UiHookCall {
+        val body: @Composable (Any) -> Unit = {
+            Box(Modifier.size(width.dp, 300.dp).drawWith { drawRect(color) })
+        }
+        val entry = Class.forName("androidx.navigation3.runtime.NavEntry").constructors
+            .single { it.parameterCount == 4 }.newInstance(route, route, emptyMap<String, Any>(), body)
+        return object : UiHookCall() {
+            override val thisObject = entry
+            override val arguments = emptyList<Any?>()
+            override fun getArgument(name: String): Any? = error("No entry arguments")
+        }
+    }
+    var albumCall by mutableStateOf(entryCall(originalAlbum, Color.Green, 400))
+    val songsCall = entryCall(songs, Color.Blue, 150)
     var target by mutableStateOf(false)
     lateinit var scene: ImageComposeScene
     lateinit var presenter: AutoCloseable
@@ -275,7 +299,12 @@ private fun checkForwardCover(output: Path) {
         scene = ImageComposeScene(400, 300, density = Density(1f)) {
             Box(Modifier.fillMaxSize()) {
                 StatsPageLayers(hostContent = {
-                    Box(Modifier.fillMaxSize().drawWith { drawRect(if (target) Color.Blue else Color.Green) })
+                    if (overlap && entries != null) {
+                        entries.Content(albumCall)
+                        if (target) entries.Content(songsCall)
+                    } else {
+                        Box(Modifier.fillMaxSize().drawWith { drawRect(if (target) Color.Blue else Color.Green) })
+                    }
                 }, statistics = {
                     if (StatsHostState.visible) StatsPageEnter(StatsHostState.closing,
                         exitMotion = StatsHostState.exitMotion,
@@ -290,8 +319,8 @@ private fun checkForwardCover(output: Path) {
         }
     }
     var time = 0L
-    fun frame(): java.awt.image.BufferedImage {
-        time += 16_666_667L
+    fun frame(stepNanos: Long = 16_666_667L): java.awt.image.BufferedImage {
+        time += stepNanos
         var bytes = byteArrayOf()
         SwingUtilities.invokeAndWait {
             scene.render(time).use { image ->
@@ -304,7 +333,18 @@ private fun checkForwardCover(output: Path) {
     try {
         frame()
         SwingUtilities.invokeAndWait { StatsHostState.open() }
-        repeat(60) { frame() }
+        var mixedFrames = 0
+        repeat(60) {
+            val pixel = frame().getRGB(200, 220)
+            val statistics = (pixel shr 16) and 255
+            val host = (pixel shr 8) and 255
+            if (statistics in 1..254 && host > 0) mixedFrames++
+        }
+        val fadeIn = HostUiRuntime.require().targets.forwardFadeIn
+        check(if (fadeIn) mixedFrames > 3 else mixedFrames == 0) {
+            "Solid page did not follow the host's forward animation: fadeIn=$fadeIn mixedFrames=$mixedFrames"
+        }
+        println("PASS solid statistics entrance: forwardFadeIn=$fadeIn mixedFrames=$mixedFrames")
         SwingUtilities.invokeAndWait { target = true; StatsHostState.requestNavigation(nativeTransition = false) }
         frame()
         val covered = frame()
@@ -319,7 +359,66 @@ private fun checkForwardCover(output: Path) {
         repeat(60) { frame() }
         check(!StatsHostState.visible && frame().getRGB(200, 35) and 0xffffff == 0x0000ff)
         println("PASS forward cover: outgoing marker remains in place, incoming content is above it, no sequential return")
-    } finally { SwingUtilities.invokeAndWait { presenter.close(); StatsHostState.close(); scene.close() } }
+
+        // The navigation request can be accepted while NavDisplay still draws the old green scene.
+        SwingUtilities.invokeAndWait {
+            PluginState.registeredHooks = originalHooks + "page-transition"
+            target = false
+            StatsHostState.open()
+        }
+        repeat(45) { frame() }
+        SwingUtilities.invokeAndWait { StatsHostState.requestNavigation() }
+        val pending = checkNotNull(StatsHostState.nativeCover)
+        repeat(4) {
+            val pixel = frame().getRGB(200, 220)
+            check((pixel and 0x00ff00) == 0) { "Old host appeared before the native transition on frame $it" }
+        }
+        SwingUtilities.invokeAndWait {
+            target = true
+            pending.complete(true)
+        }
+        repeat(4) { frame() }
+        check(StatsHostState.visible && frame().getRGB(200, 220) and 0xffffff == 0x0000ff) {
+            "Native target did not appear during the statistics exit"
+        }
+        println("PASS delayed native scene: no old route in the first four frames, new route covers statistics")
+        if (entries != null) {
+            repeat(40) { frame() }
+            SwingUtilities.invokeAndWait { overlap = true; target = false }
+            repeat(3) { frame() }
+            check(entries.contains(originalAlbum) && !entries.contains(album))
+            // Reuse the same composition slot for an equal route with a different identity.
+            SwingUtilities.invokeAndWait { albumCall = entryCall(album, Color.Green, 400) }
+            repeat(3) { frame() }
+            check(!entries.contains(originalAlbum) && entries.contains(album)) {
+                "Recreated album still tracks the previous route instance"
+            }
+            println("PASS equal album route replacement releases the old instance and tracks the new one")
+            check(frame().getRGB(300, 220) and 0xffffff == 0x00ff00)
+            SwingUtilities.invokeAndWait { StatsHostState.open() }
+            repeat(45) { frame() }
+            SwingUtilities.invokeAndWait {
+                StatsHostState.requestNavigation(outgoingRoute = album, destination = songs)
+                target = true
+            }
+            check(StatsHostState.coveredRoute === album && StatsHostState.nativeCover == null)
+            // Keep both actual NavEntry compositions alive for the full overlap observed at 120 Hz.
+            repeat(30) { index ->
+                val image = frame(8_333_333L)
+                check((image.getRGB(300, 220) and 0x00ff00) == 0) { "Old album leaked at frame $index" }
+                if (index > 1) check(image.getRGB(60, 220) and 0xffffff == 0x0000ff)
+            }
+            check(entries.contains(album) && entries.contains(songs))
+            println("PASS overlapping NavEntry content: 30 frames without old album pixels while incoming songs draw")
+        }
+    } finally {
+        SwingUtilities.invokeAndWait {
+            PluginState.registeredHooks = originalHooks
+            presenter.close()
+            StatsHostState.close()
+            scene.close()
+        }
+    }
 }
 
 /** Exercise the actual native container callback with its original business arguments. */
@@ -379,7 +478,6 @@ private fun checkNestedMaterialHook(output: Path) {
     SwingUtilities.invokeAndWait {
         StatsHostState.close()
         presenter = StatsHostState.attachPresenter()
-        StatsHostState.setAnimationsEnabled(true)
         scene = ImageComposeScene(400, 300, density = Density(1f)) {
             Box(Modifier.fillMaxSize().drawWith { drawRect(Color(0xFF276B56)) }) {
                 StatsPageLayers(hostContent = {

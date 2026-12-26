@@ -45,6 +45,7 @@ internal val PageEasing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
 const val StatsMotionDurationMillis = 300
 const val StatsPageOffsetPixels = 150
 const val StatsPageSpringStiffness = 500f
+// Only in-page controls read this preference. The page shell moves with the host.
 val LocalStatsAnimationsEnabled = staticCompositionLocalOf { true }
 val LocalStatsPageExiting = staticCompositionLocalOf { false }
 internal val LocalStatsHostFade = staticCompositionLocalOf<Animatable<Float, AnimationVector1D>?> { null }
@@ -88,30 +89,26 @@ fun StatsPageEnter(
     transitionTicket: Long = 0L,
     content: @Composable () -> Unit
 ) {
-    val enabled = LocalStatsAnimationsEnabled.current
     val offset = LocalStatsPageOffset.current ?: remember {
-        Animatable(IntOffset(0, if (enabled) StatsPageOffsetPixels else 0), IntOffset.VectorConverter)
+        Animatable(IntOffset(0, StatsPageOffsetPixels), IntOffset.VectorConverter)
     }
-    val opacity = remember { Animatable(1f) }
+    // Initialize only on mount. Reversing a return continues from the in-flight alpha.
+    val opacity = remember {
+        val fadeIn = !exiting && HostUiRuntime.current?.targets?.forwardFadeIn == true
+        Animatable(if (fadeIn) 0f else 1f)
+    }
     val velocities = remember { PageSpringVelocity() }
     val hostFade = LocalStatsHostFade.current
     val finished by rememberUpdatedState(onExited)
     val entered by rememberUpdatedState(onEntered)
     val currentTicket by rememberUpdatedState(transitionTicket)
-    LaunchedEffect(keys = arrayOf(enabled, exiting, exitMotion, hostFade, transitionTicket)) {
-        UiPerformanceProbe.mark("page_transition_start", "exiting=$exiting motion=$exitMotion animations=$enabled")
+    LaunchedEffect(exiting, exitMotion, hostFade, transitionTicket) {
+        UiPerformanceProbe.mark("page_transition_start", "exiting=$exiting motion=$exitMotion")
         val navigating = exiting && exitMotion == StatsExitMotion.Navigate
         val targetOffset = if (navigating) offset.value else IntOffset(0, if (exiting) StatsPageOffsetPixels else 0)
         val targetOpacity = if (exiting) 0f else 1f
         val targetHostOpacity = if (exiting) 1f else 0f
-        if (!enabled) {
-            offset.snapTo(targetOffset)
-            opacity.snapTo(targetOpacity)
-            hostFade?.snapTo(targetHostOpacity)
-            velocities.offset = IntOffset.Zero
-            velocities.opacity = 0f
-            velocities.hostOpacity = 0f
-        } else coroutineScope {
+        coroutineScope {
             // Use the same typed pixel/alpha springs as SPW, without a fixed duration.
             // A new target cancels this scope and continues from the current values/velocity.
             launch {

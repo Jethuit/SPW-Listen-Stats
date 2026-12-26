@@ -51,9 +51,10 @@ internal object HostSaltGlass {
         val glassStyle: String,
         val popupMenuStyle: MethodHandle,
         val darkGlassLuminanceLimit: MethodHandle,
-        val newSmoothShape: MethodHandle,
+        val newShape: (Dp) -> Shape,
         val menuMaterial: MethodHandle,
-        val menuShadow: MethodHandle?
+        val menuShadow: MethodHandle?,
+        val glassShadow: MethodHandle?
     )
 
     private val resolution: Result<Handles> by lazy { resolve() }
@@ -97,13 +98,17 @@ internal object HostSaltGlass {
 
     fun createShape(cornerRadius: Dp): Shape? {
         val h = handles ?: return null
-        return runCatching {
-            h.newSmoothShape.invoke(cornerRadius.value, 0f, false, ShapeDefaultOptionsMask, null) as Shape
-        }.getOrNull()
+        return runCatching { h.newShape(cornerRadius) }.getOrNull()
     }
 
+    @Composable
     fun menuShadow(shape: Shape, isDark: Boolean, graphicsContext: GraphicsContext): Modifier? {
-        val shadow = handles?.menuShadow ?: return null
+        val h = handles ?: return null
+        val nativeShadow = h.glassShadow
+        if (nativeShadow != null) {
+            return nativeShadow.invoke(Modifier, shape, currentComposer, 384) as Modifier
+        }
+        val shadow = h.menuShadow ?: return null
         return runCatching {
             shadow.invoke(Modifier, shape, isDark, false, graphicsContext.shadowContext) as Modifier
         }.getOrNull()
@@ -149,6 +154,30 @@ internal object HostSaltGlass {
         ) as Modifier
     }
 
+    private fun shapeFactory(lookup: MethodHandles.Lookup, shape: Class<*>): (Dp) -> Shape {
+        return when (shape.name) {
+            "com.moriafly.salt.ui.internal.glass.ContinuousRoundedCornerShape" -> {
+                // Use the host's Dp overload. The unmangled float overload accepts pixels.
+                val factories = Class.forName("${shape.name}Kt", false, shape.classLoader)
+                val factory = factories.methods.single {
+                    it.name.startsWith("${shape.simpleName}-") && it.returnType == shape &&
+                        java.lang.reflect.Modifier.isStatic(it.modifiers) &&
+                        it.parameterTypes.toList() == listOf(java.lang.Float.TYPE, java.lang.Float.TYPE)
+                }
+                val create = lookup.unreflect(factory)
+                fun(radius: Dp): Shape = create.invoke(radius.value, 1f) as Shape
+            }
+            "com.moriafly.salt.ui.internal.SmoothRoundedRectangleShape" -> {
+                val marker = Class.forName("kotlin.jvm.internal.DefaultConstructorMarker", false, shape.classLoader)
+                val constructor = lookup.findConstructor(shape, MethodType.methodType(
+                    Void.TYPE, java.lang.Float.TYPE, java.lang.Float.TYPE, java.lang.Boolean.TYPE, Integer.TYPE, marker
+                ))
+                fun(radius: Dp): Shape = constructor.invoke(radius.value, 0f, false, ShapeDefaultOptionsMask, null) as Shape
+            }
+            else -> error("Unsupported SaltUI menu shape ${shape.name}")
+        }
+    }
+
     private fun resolve(): Result<Handles> {
         // Resolve exclusively from the host classloader that owns Compose Modifier so
         // PopupBackdrop, PopupMenuDefaults, and SaltTheme come from the same SPW host runtime.
@@ -159,8 +188,6 @@ internal object HostSaltGlass {
             val styleClass = Class.forName("com.moriafly.salt.ui.popup.PopupMenuStyle", false, loader)
             val defaultsClass = Class.forName("com.moriafly.salt.ui.popup.PopupMenuDefaults", false, loader)
             val surfaceKt = Class.forName("com.moriafly.salt.ui.popup.MenuSurfaceMaterialKt", false, loader)
-            val smoothShapeClass = Class.forName("com.moriafly.salt.ui.internal.SmoothRoundedRectangleShape", false, loader)
-            val markerClass = Class.forName("kotlin.jvm.internal.DefaultConstructorMarker", false, loader)
 
             val newBackdrop = lookup.findConstructor(
                 backdropClass,
@@ -195,32 +222,16 @@ internal object HostSaltGlass {
                 "darkGlassLuminanceLimit-4WTKRHQ",
                 MethodType.methodType(Float::class.javaObjectType, styleClass, java.lang.Long.TYPE)
             )
-            val newSmoothShape = lookup.findConstructor(
-                smoothShapeClass,
-                MethodType.methodType(
-                    Void.TYPE,
-                    java.lang.Float.TYPE,
-                    java.lang.Float.TYPE,
-                    java.lang.Boolean.TYPE,
-                    Integer.TYPE,
-                    markerClass
-                )
-            )
-            val menuMaterial = lookup.findStatic(
-                surfaceKt,
-                "menuMaterial",
-                MethodType.methodType(
-                    Modifier::class.java,
-                    Modifier::class.java,
-                    smoothShapeClass,
-                    styleClass,
-                    backdropClass,
-                    java.lang.Boolean.TYPE,
-                    Float::class.javaObjectType,
-                    Composer::class.java,
-                    Integer.TYPE
-                )
-            )
+            // Both shape classes can coexist. Follow the actual menu signature.
+            val materialParameters = listOf(styleClass, backdropClass, java.lang.Boolean.TYPE,
+                Float::class.javaObjectType, Composer::class.java, Integer.TYPE)
+            val materialMethod = surfaceKt.methods.single {
+                it.name == "menuMaterial" && java.lang.reflect.Modifier.isStatic(it.modifiers) &&
+                    it.returnType == Modifier::class.java && it.parameterTypes.drop(2) == materialParameters &&
+                    it.parameterTypes[0] == Modifier::class.java && Shape::class.java.isAssignableFrom(it.parameterTypes[1])
+            }
+            val newShape = shapeFactory(lookup, materialMethod.parameterTypes[1])
+            val menuMaterial = lookup.unreflect(materialMethod)
             val menuShadow = runCatching {
                 lookup.findStatic(
                     surfaceKt,
@@ -231,7 +242,16 @@ internal object HostSaltGlass {
                     )
                 )
             }.getOrNull()
-            PluginLog.info("host SaltUI glass bridge enabled: $glassStyle")
+            // SPW 1.21 draws an outer shadow separately from the clipped backdrop.
+            val glassShadow = runCatching {
+                val shadows = Class.forName("com.moriafly.salt.ui.material.GlassShadowKt", false, loader)
+                val level = Class.forName("com.moriafly.salt.ui.material.GlassShadow", false, loader)
+                val draw = lookup.findStatic(shadows, "glassShadow", MethodType.methodType(
+                    Modifier::class.java, Modifier::class.java, Shape::class.java, level, Composer::class.java, Integer.TYPE
+                ))
+                MethodHandles.insertArguments(draw, 2, level.getField("High").get(null))
+            }.getOrNull()
+            PluginLog.info("host SaltUI glass bridge enabled: $glassStyle; native outer shadow=${glassShadow != null}")
             Handles(
                 newBackdrop = newBackdrop,
                 backdropSourceModifier = backdropSourceModifier,
@@ -240,9 +260,10 @@ internal object HostSaltGlass {
                 glassStyle = glassStyle,
                 popupMenuStyle = popupMenuStyle,
                 darkGlassLuminanceLimit = darkGlassLuminanceLimit,
-                newSmoothShape = newSmoothShape,
+                newShape = newShape,
                 menuMaterial = menuMaterial,
-                menuShadow = menuShadow
+                menuShadow = menuShadow,
+                glassShadow = glassShadow
             )
         }.onFailure { failure ->
             PluginLog.info("host SaltUI glass unavailable, using fallback surfaces: ${failure.javaClass.simpleName} ${failure.message}")

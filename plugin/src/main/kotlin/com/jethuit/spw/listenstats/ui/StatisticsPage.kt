@@ -22,7 +22,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import com.jethuit.spw.listenstats.ui.StatsText as Text
 import androidx.compose.runtime.LaunchedEffect
@@ -113,7 +112,6 @@ fun ListenStatsApp() {
         }
     }
 
-    SideEffect { StatsHostState.setAnimationsEnabled(displayPreferences.pageAnimations) }
     LaunchedEffect(displayPreferences.rankingPageSize) { viewModel.resetRankPage() }
     LaunchedEffect(state.scrollBottomRequest) {
         if (state.scrollBottomRequest > 0) {

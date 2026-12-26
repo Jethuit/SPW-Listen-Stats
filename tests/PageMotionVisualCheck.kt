@@ -205,17 +205,19 @@ fun main(args: Array<String>) {
             frame(); frame()
             SwingUtilities.invokeAndWait { show = true }
             frame(); frame()
-            val immediateEntry = frame()
-            check(sameRegion(immediateEntry, settle(), 20, 144, 380, 220)) { "Disabled entry still animates" }
+            val entering = frame()
+            check(!sameRegion(entering, settle(), 20, 20, 350, 250)) { "Internal preference skipped page entry" }
             SwingUtilities.invokeAndWait { page = StatsPage.Ranking }
             frame(); frame()
             val immediatePage = frame()
             check(sameRegion(immediatePage, settle(), 20, 144, 380, 240)) { "Disabled page switch still animates" }
             SwingUtilities.invokeAndWait { exiting = true }
             frame(); frame(); frame()
-            check(!show && closed == 2) { "Disabled exit did not complete immediately" }
-            println("PASS $name: no hover fill; downward fade, retained exit, blocked clicks, reversal and immediate disabled exit")
-            println("PASS $name: animation switch bypasses entry and page transitions")
+            check(show && closed == 1) { "Internal preference skipped page exit" }
+            settle()
+            check(!show && closed == 2) { "Page exit never completed" }
+            println("PASS $name: no hover fill; downward fade, retained exit, blocked clicks and reversal")
+            println("PASS $name: disabling internal transitions keeps page entry and exit animated")
             println("PASS $name: navigation click, entry, directional body switch, fixed title and rapid reversals")
         } finally { SwingUtilities.invokeAndWait { scene.close() } }
     }

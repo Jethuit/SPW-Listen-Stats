@@ -43,6 +43,7 @@ import com.jethuit.spw.listenstats.ui.IncompatibleStatisticsUi
 import com.jethuit.spw.listenstats.ui.HostBytecodeIndex
 import com.jethuit.spw.listenstats.ui.StatsHostTransitionHooks
 import com.jethuit.spw.listenstats.ui.HookFailurePolicy
+import com.jethuit.spw.listenstats.ui.HookRegistrationFailure
 import com.jethuit.spw.listenstats.ui.HookHandles
 import com.jethuit.spw.listenstats.ui.HostHookInstallation
 import com.jethuit.spw.listenstats.ui.UiPerformanceProbe
@@ -127,10 +128,9 @@ internal class PluginSession private constructor(private val context: PluginCont
                 uiStartup.complete(Unit)
                 PluginLog.error("Structural host UI discovery/installation failed", failure)
                 val guidance = (failure as? IncompatibleStatisticsUi)?.guidance
+                    ?: "当前 SPW ${context.spwVersion} 的统计页面接入失败，请在插件配置中写入诊断日志"
                 PluginState.uiCompatibilityWarning = guidance
-                WorkshopApi.ui.toast(guidance?.let { "听歌记录已启用。$it" }
-                    ?: "听歌记录已启用，但统计页面接入失败，请在插件配置中写入诊断日志",
-                    WorkshopApi.Ui.ToastType.Warning)
+                WorkshopApi.ui.toast("听歌记录已启用。$guidance", WorkshopApi.Ui.ToastType.Warning)
             },
             report = { status ->
                 if (current === this) {
@@ -156,14 +156,21 @@ internal class PluginSession private constructor(private val context: PluginCont
             try { return action() }
             finally { timings[group] = (System.nanoTime() - started) / 1_000_000 }
         }
-        var complete = bridge.cacheable
+        fun optionalHook(name: String, register: () -> AutoCloseable) {
+            try {
+                handles += measure(name, register)
+                PluginState.registeredHooks += name
+            } catch (failure: Throwable) {
+                if (HookFailurePolicy.noRetry(failure)) throw failure
+                if (failure is HookRegistrationFailure && !failure.rollbackComplete) throw failure
+                val reason = if (failure is HookRegistrationFailure) failure.cause ?: failure else failure
+                bridge.registrationFailures += name to (reason.message ?: reason.javaClass.simpleName)
+                PluginLog.error("Optional host hook unavailable: $name", failure)
+            }
+        }
+
         try {
             handles += HostUiRuntime.activate(bridge)
-            handles += measure("transitions") {
-                StatsHostTransitionHooks.register { method, parameters, callback ->
-                    WorkshopApi.hookRegistrar.hookMethod(StatsHostTransitionHooks.TARGET_CLASS, method, parameters, callback)
-                }
-            }
             handles += measure("navigation") {
                 StatsNavigationHooks.register { method, parameters, callback ->
                     WorkshopApi.hookRegistrar.hookMethod(bridge.targets.navigation.navigate.className, method, parameters, callback)
@@ -174,52 +181,45 @@ internal class PluginSession private constructor(private val context: PluginCont
                     WorkshopApi.hookRegistrar.replaceComposable(target, method, caller, parameters, 50, content)
                 }
             }
-            PluginState.registeredHooks = setOf("page", "navigation", "page-transition", "page-isolation")
-            // Full descriptors remain available in explicit diagnostics; keep startup logging compact.
+            PluginState.registeredHooks = setOf("page", "navigation", "page-isolation")
             PluginLog.info("Core host UI hooks registered")
-            try {
-                handles += measure("titlebar") {
+
+            bridge.entryContent?.let { entries ->
+                optionalHook("entry-isolation") {
+                    WorkshopApi.hookRegistrar.replaceComposable(entries.site.target.className, entries.site.target.name,
+                        entries.site.callerClass, emptyList(), 50, entries)
+                }
+            }
+            if (bridge.transitions.isNotEmpty()) {
+                optionalHook("page-transition") {
+                    StatsHostTransitionHooks.register { method, parameters, callback ->
+                        WorkshopApi.hookRegistrar.hookMethod(StatsHostTransitionHooks.TARGET_CLASS, method, parameters, callback)
+                    }
+                }
+            }
+            if (bridge.caption != null) {
+                optionalHook("titlebar") {
                     StatsTitlebarEntry.register(showTitlebar = { entryPlacement.showTitlebar }) { target, method, caller, parameters, content ->
                         WorkshopApi.hookRegistrar.afterComposable(target, method, caller, parameters, 50, content)
                     }
                 }
-                PluginState.registeredHooks += "titlebar"
-            } catch (failure: Throwable) {
-                if (HookFailurePolicy.noRetry(failure)) throw failure
-                complete = false
-                PluginLog.error("Optional titlebar entry unavailable", failure)
             }
-            try {
-                handles += measure("sidebar") {
+            if (bridge.sidebar != null) {
+                optionalHook("sidebar") {
                     StatsSidebarEntry.register(addHook = { target, method, caller, parameters, content ->
                         WorkshopApi.hookRegistrar.afterComposable(target, method, caller, parameters, 25, content)
                     }, replaceHook = { target, method, caller, parameters, content ->
                         WorkshopApi.hookRegistrar.replaceComposable(target, method, caller, parameters, 50, content)
                     }, showSidebar = { entryPlacement.showSidebar })
                 }
-                PluginState.registeredHooks += "sidebar"
-            } catch (failure: Throwable) {
-                if (HookFailurePolicy.noRetry(failure)) throw failure
-                complete = false
-                PluginLog.error("Optional sidebar entry unavailable", failure)
-                if (failure is com.jethuit.spw.listenstats.ui.HookRegistrationFailure && !failure.rollbackComplete) throw failure
             }
             handles += entryPlacement.installed("sidebar" in PluginState.registeredHooks,
                 "titlebar" in PluginState.registeredHooks)
             bridge.queueNotifications?.let { queueTargets ->
-                try {
-                    handles += measure("queue-notification") {
-                        QueueNotificationHooks.register(queueTargets) { target, method, parameters, callback ->
-                            WorkshopApi.hookRegistrar.hookMethod(target, method, parameters, callback)
-                        }
+                optionalHook("queue-notification") {
+                    QueueNotificationHooks.register(queueTargets) { target, method, parameters, callback ->
+                        WorkshopApi.hookRegistrar.hookMethod(target, method, parameters, callback)
                     }
-                    PluginState.registeredHooks += "queue-notification"
-                } catch (failure: Throwable) {
-                    if (HookFailurePolicy.noRetry(failure)) throw failure
-                    complete = false
-                    bridge.queueRegistrationFailure = failure.message ?: failure.javaClass.simpleName
-                    PluginLog.error("Optional silent queue insertion unavailable", failure)
-                    if (failure is com.jethuit.spw.listenstats.ui.HookRegistrationFailure && !failure.rollbackComplete) throw failure
                 }
             }
         } catch (failure: Throwable) {
@@ -229,7 +229,7 @@ internal class PluginSession private constructor(private val context: PluginCont
             PluginLog.info("Host UI install stages_ms=$timings")
         }
         val registered = PluginState.registeredHooks
-        return HostHookInstallation(handles, complete, onClosed = {
+        return HostHookInstallation(handles, bridge.cacheable, onClosed = {
             if (PluginState.registeredHooks === registered) PluginState.registeredHooks = emptySet()
         })
     }

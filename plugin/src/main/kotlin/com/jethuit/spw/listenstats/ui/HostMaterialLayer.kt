@@ -16,7 +16,11 @@ import androidx.compose.runtime.currentComposer
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -125,6 +129,19 @@ fun HostMaterialLayer(content: @Composable () -> Unit) {
     val visible = StatsHostState.visible
     val fade = LocalStatsHostFade.current
     val navigating = StatsHostState.navigating
+    val nativeNavigation = navigating && StatsHostState.nativeNavigation
+    val cover = StatsHostState.nativeCover
+    // null while waiting, true after a native snap, false for the layer fade fallback.
+    var nativeReady by remember(cover) { mutableStateOf<Boolean?>(if (cover == null) false else null) }
+    if (cover != null) {
+        LaunchedEffect(cover) {
+            // Acceptance precedes NavDisplay composition. Keep the route placed but invisible
+            // until the outgoing scene has had an animation frame to apply its snap exit.
+            val adapted = cover.await()
+            if (adapted) withFrameNanos { }
+            nativeReady = adapted
+        }
+    }
     // Same-route tool pages do not participate in NavDisplay's entrance.
     val toolOffset = remember(StatsHostState.navigationTicket) {
         Animatable(IntOffset(0, if (navigating && !StatsHostState.nativeNavigation) StatsPageOffsetPixels else 0),
@@ -136,7 +153,14 @@ fun HostMaterialLayer(content: @Composable () -> Unit) {
     RetainedHostContent(
         hidden = visible,
         drawWhileHidden = navigating || (fade != null && fade.value > 0f),
-        opacity = { if (!visible || navigating) 1f else fade?.value ?: 0f },
+        opacity = {
+            when {
+                !visible -> 1f
+                navigating && (!nativeNavigation || StatsHostState.coveredRoute != null || nativeReady == true) -> 1f
+                nativeNavigation && nativeReady == null -> 0f
+                else -> fade?.value ?: 0f
+            }
+        },
         aboveStatistics = navigating,
         translationY = { toolOffset.value.y.toFloat() },
         // Native material navigation briefly overlaps both pages: fade the whole old
@@ -148,10 +172,9 @@ fun HostMaterialLayer(content: @Composable () -> Unit) {
 @Composable
 fun StatsPageLayers(hostContent: @Composable () -> Unit, statistics: @Composable () -> Unit = { StatsOverlay() }) {
     // One fade per presented page, shared with its spring rather than a second timer.
-    val animations = com.jethuit.spw.listenstats.data.StatsSnapshots.current?.latest?.preferences?.pageAnimations ?: true
-    val fade = if (StatsHostState.visible) remember { Animatable(if (animations) 1f else 0f) } else null
+    val fade = if (StatsHostState.visible) remember { Animatable(1f) } else null
     val offset = if (StatsHostState.visible) remember {
-        Animatable(IntOffset(0, if (animations) StatsPageOffsetPixels else 0), IntOffset.VectorConverter)
+        Animatable(IntOffset(0, StatsPageOffsetPixels), IntOffset.VectorConverter)
     } else null
     val bridge = HostUiRuntime.current
     val appearance = rememberHostAppearance(bridge?.initialAppearance ?: HostAppearance(),

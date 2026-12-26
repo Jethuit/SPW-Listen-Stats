@@ -13,15 +13,23 @@ object StatsHostTransitionHooks {
     val TARGET_CLASS: String get() = HostUiRuntime.require().targets.page.target.className
 
     fun register(addHook: (String, List<String>, MethodHook) -> AutoCloseable): AutoCloseable {
+        val bridge = HostUiRuntime.require()
         val handles = HookHandles()
         try {
-            for (target in HostUiRuntime.require().targets.transitions) {
+            for (target in bridge.transitions) {
                 handles += addHook(target.name, target.parameters, object : MethodHook(50) {
                     override fun after(call: MethodHookParam) {
-                        if (!StatsHostState.navigating || !StatsHostState.nativeNavigation || call.throwable != null) return
-                        val original = call.result as? ContentTransform ?: return
+                        if (HostUiRuntime.current !== bridge || !bridge.acceptingActions) return
+                        if (!StatsHostState.navigating || !StatsHostState.nativeNavigation) return
+                        if (StatsHostState.coveredRoute != null) return
+                        val original = call.result as? ContentTransform
+                        if (call.isOriginalSkipped || call.throwable != null || original == null) {
+                            StatsHostState.nativeCover?.complete(false)
+                            return
+                        }
                         call.setResult(ContentTransform(original.targetContentEnter, fadeOut(snap()),
                             original.targetContentZIndex, original.sizeTransform))
+                        StatsHostState.nativeCover?.complete(true)
                     }
                 })
             }

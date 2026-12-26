@@ -19,8 +19,11 @@ class HostUiBridge(val targets: HostUiTargets, private val loader: ClassLoader,
     internal val songPlayback = SongPlaybackTargets(loader)
     val initialAppearance = readAppearance()
     private val preparationWarnings = mutableListOf<String>()
-    val warnings: List<String> get() = targets.warnings + preparationWarnings
-    val cacheable: Boolean get() = targets.caption != null && targets.theme != null && warnings.isEmpty()
+    @Volatile internal var registrationFailures: Map<String, String> = emptyMap()
+    val warnings: List<String> get() = targets.warnings + preparationWarnings +
+        registrationFailures.map { (name, reason) -> "$name registration: $reason" }
+    val cacheable: Boolean get() = targets.caption != null && targets.theme != null &&
+        transitions.isNotEmpty() && warnings.isEmpty()
     private fun <T> optional(role: String, prepare: () -> T): T? = runCatching(prepare)
         .onFailure { if (HookFailurePolicy.noRetry(it)) throw it; preparationWarnings += "$role reflection: ${it.message}" }.getOrNull()
     fun method(key: HostMethod): Method {
@@ -71,16 +74,36 @@ class HostUiBridge(val targets: HostUiTargets, private val loader: ClassLoader,
         }
         QueueNotificationHooks.Targets(coroutine, items, success)
     } }
-    @Volatile internal var queueRegistrationFailure: String? = null
     init {
         method(targets.page.target)
         Class.forName(targets.page.callerClass, false, loader)
         Class.forName(targets.layer.callerClass, false, loader)
         listOf(targets.navigation.back, targets.navigation.forward, targets.navigation.replace).forEach { method(it) }
-        targets.transitions.forEach { check(Modifier.isStatic(method(it).modifiers)) }
     }
 
     // Optional groups are prepared independently, before installing their hooks.
+    internal val entryContent = targets.entryContent?.let { site -> optional("entry content") {
+        val caller = Class.forName(site.callerClass, false, loader)
+        check(caller.superclass?.name == "androidx.navigation3.runtime.NavEntryDecorator")
+        val content = method(site.target)
+        check(!Modifier.isStatic(content.modifiers) && content.declaringClass.name == "androidx.navigation3.runtime.NavEntry")
+        val route = field(HostField(site.target.owner, "key", "Ljava/lang/Object;"))
+        check(!Modifier.isStatic(route.modifiers))
+        HostEntryIsolation(site, content, route)
+    } }
+    val transitions = if (targets.transitions.isEmpty()) emptyList() else optional("page transitions") {
+        val scope = listOf("androidx.compose.animation.AnimatedContentTransitionScope")
+        val expected = listOf(scope, scope, scope + "int")
+        check(targets.transitions.map { it.parameters } == expected && targets.transitions.distinct().size == 3) {
+            "Incomplete or ambiguous desktop transitions"
+        }
+        for (target in targets.transitions) {
+            check(target.owner == targets.page.target.owner &&
+                target.returnType == "Landroidx/compose/animation/ContentTransform;" &&
+                Modifier.isStatic(method(target).modifiers)) { "Unexpected transition callback: $target" }
+        }
+        targets.transitions
+    }.orEmpty()
     val caption = targets.caption?.let { key -> optional("caption") {
         method(key.entry.target)
         Class.forName(key.entry.callerClass, false, loader)

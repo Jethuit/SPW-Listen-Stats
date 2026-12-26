@@ -12,7 +12,7 @@ fun main(args: Array<String>) {
     val scanStarted = System.nanoTime()
     val index = HostBytecodeIndex.read(path)
     val targets = HostUiDiscovery.discover(index)
-    println("OFFLINE host=$path full scan_ms=${(System.nanoTime() - scanStarted) / 1_000_000}")
+    println("OFFLINE host=$path full scan_ms=${(System.nanoTime() - scanStarted) / 1_000_000} forwardFadeIn=${targets.forwardFadeIn}")
     check(targets.caption != null && targets.theme != null && targets.warnings.isEmpty())
     check(index.body(targets.caption!!.entry.target)?.composeTrace?.contains(".DebugCaptionButton (") == true)
     val prepareStarted = System.nanoTime()
@@ -51,6 +51,7 @@ fun main(args: Array<String>) {
     check(renamed.caption!!.entry == site(targets.caption!!.entry))
     check(renamed.caption!!.control == method(targets.caption!!.control))
     check(renamed.transitions == targets.transitions.map(::method))
+    check(renamed.forwardFadeIn == targets.forwardFadeIn)
     check(renamed.theme!!.configs == method(targets.theme!!.configs) && renamed.theme!!.dark == method(targets.theme!!.dark))
     check(renamed.warnings.isEmpty())
     check(renamed.sidebar!!.entry == site(targets.sidebar!!.entry))
@@ -73,12 +74,26 @@ fun main(args: Array<String>) {
         if (b.method.owner == targets.layer.caller && targets.layer.target in b.calls)
             b.copy(calls = b.calls + targets.layer.target) else b
     })
-    rejected("missing desktop transform", index.methods.filter { it.method != targets.transitions.first() })
     rejected("missing back", index.methods.filter { it.method != targets.navigation.back })
     rejected("missing player predicate", index.methods.map { b ->
         if (b.method == targets.navigation.back) b.copy(calls = b.calls - targets.navigation.expanded) else b
     })
     println("PASS missing/ambiguous core targets and duplicate call sites fail before registration")
+
+    val forward = checkNotNull(index.body(targets.transitions.first()))
+    val duplicate = forward.copy(method = forward.method.copy(name = "duplicateForward"))
+    for (methods in listOf(index.methods - forward, index.methods + duplicate)) {
+        val fallback = HostUiDiscovery.discover(HostBytecodeIndex(methods, index.fields, index.queueClasses))
+        check(fallback.transitions.isEmpty() && fallback.warnings.any { it.startsWith("page transitions:") })
+        check(fallback.page == targets.page && fallback.layer == targets.layer && fallback.navigation == targets.navigation)
+        check(fallback.caption == targets.caption && fallback.sidebar == targets.sidebar)
+        check(!HostUiBridge(fallback, bridge.javaClass.classLoader).cacheable)
+    }
+    val stale = targets.transitions.toMutableList()
+    stale[0] = forward.method.copy(name = "removedCallback")
+    val degraded = HostUiBridge(targets.copy(transitions = stale), bridge.javaClass.classLoader)
+    check(degraded.transitions.isEmpty() && !degraded.cacheable && degraded.layer == bridge.layer)
+    println("PASS missing, ambiguous or unresolvable transitions preserve the page, navigation and entries")
 
     val captionBody = index.body(targets.caption!!.control)!!
     val noCaption = HostUiDiscovery.discover(HostBytecodeIndex(index.methods - captionBody, index.fields))

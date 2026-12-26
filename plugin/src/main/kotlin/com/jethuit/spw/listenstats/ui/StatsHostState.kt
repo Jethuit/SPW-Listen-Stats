@@ -2,11 +2,14 @@ package com.jethuit.spw.listenstats.ui
 
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.setValue
+import com.jethuit.spw.listenstats.PluginLog
 import com.jethuit.spw.listenstats.PluginState
 import com.jethuit.spw.listenstats.ui.StatsNavigationStateMachine.Event
 import com.jethuit.spw.listenstats.ui.StatsNavigationStateMachine.ForwardHistory
 import com.jethuit.spw.listenstats.ui.StatsNavigationStateMachine.Page
+import kotlinx.coroutines.CompletableDeferred
 
 enum class StatsExitMotion { Return, Navigate }
 
@@ -20,7 +23,6 @@ object StatsHostState {
 
     private var navigation by mutableStateOf(StatsNavigationStateMachine.State())
     private var presenter: Presenter? = null
-    private var animationsEnabled = true
 
     val visible: Boolean get() = navigation.visible
     val entering: Boolean get() = navigation.page == Page.Entering
@@ -29,7 +31,12 @@ object StatsHostState {
     val exitMotion: StatsExitMotion get() = if (navigating) StatsExitMotion.Navigate else StatsExitMotion.Return
     val nativeNavigation: Boolean get() = (navigation.page as? Page.ExitingCover)?.nativeTransition ?: true
     val navigationTicket: Long get() = navigation.navigationTicket
-    val canAnimateClose: Boolean get() = visible && presenter != null && animationsEnabled
+    // One signal per accepted native navigation. Same-route plugin switches have no NavDisplay scene.
+    internal var nativeCover: CompletableDeferred<Boolean>? = null
+        private set
+    internal var coveredRoute by mutableStateOf<Any?>(null, referentialEqualityPolicy())
+        private set
+    private val canAnimateClose: Boolean get() = visible && presenter != null
     val navigating: Boolean get() = navigation.page is Page.ExitingCover
     val revealHostOnExit: Boolean get() = !navigating
     internal val canRequestOpen: Boolean get() = navigation.canRequestOpen
@@ -49,8 +56,6 @@ object StatsHostState {
         }
     }
 
-    fun setAnimationsEnabled(enabled: Boolean) { animationsEnabled = enabled }
-
     fun open() { dispatch(Event.Show) }
 
     fun requestClose() {
@@ -58,8 +63,20 @@ object StatsHostState {
         dispatch(Event.Back(canAnimateClose))
     }
 
-    fun requestNavigation(nativeTransition: Boolean = true, preserveForward: Boolean = false) {
+    fun requestNavigation(nativeTransition: Boolean = true, preserveForward: Boolean = false,
+                          outgoingRoute: Any? = null, destination: Any? = null) {
         if (visible) presenter?.dismissTopDialog?.invoke()
+        val entries = HostUiRuntime.current?.entryContent
+        coveredRoute = when {
+            !canAnimateClose || !nativeTransition || destination == null -> null
+            coveredRoute != null && coveredRoute != destination -> coveredRoute
+            outgoingRoute != null && outgoingRoute != destination && entries?.contains(outgoingRoute) == true -> outgoingRoute
+            else -> null
+        }
+        if (nativeTransition && canAnimateClose) {
+            val mode = if (coveredRoute != null) "entry" else if ("page-transition" in PluginState.registeredHooks) "transition" else "layer"
+            PluginLog.info("Statistics native exit: isolation=$mode")
+        }
         dispatch(Event.HostNavigated(canAnimateClose, nativeTransition, preserveForward))
     }
 
@@ -81,6 +98,14 @@ object StatsHostState {
         if (next.page == Page.Entering && next.motionTicket != previous.motionTicket) {
             PluginState.statisticsFirstDrawAt = null
         }
+        if (next.page !is Page.ExitingCover) {
+            coveredRoute = null
+            nativeCover = null
+        } else if (next.navigationTicket != previous.navigationTicket) {
+            nativeCover = if (coveredRoute == null && next.page.nativeTransition && "page-transition" in PluginState.registeredHooks) {
+                CompletableDeferred()
+            } else null
+        }
         navigation = next
         return true
     }
@@ -93,6 +118,8 @@ object StatsHostState {
             presenter?.dismissTopDialog?.invoke()
         } finally {
             StatsNavigationHooks.clearForwardReturn()
+            coveredRoute = null
+            nativeCover = null
             navigation = navigation.stopped()
         }
     }

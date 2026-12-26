@@ -73,27 +73,12 @@ object HostUiDiscovery {
         val navigation = HostNavigationTargets(stack, local, navigate.method, replace.method, forward.method, back.method,
             player, expanded, dialog)
 
-        // Restrict to the root's desktop spring transforms, excluding iOS container slides.
-        val transforms = bodies.filter { it.method.owner == root.method.owner && it.isStatic &&
-            it.method.returnType == "Landroidx/compose/animation/ContentTransform;" && it.calls.any {
-                it.owner == "androidx/compose/animation/core/AnimationSpecKt" && it.name.startsWith("spring")
-            } }
-        fun transform(parameters: List<String>, incomingSlide: Boolean): HostMethod = unique(transforms.filter { b ->
-            b.method.parameters == parameters && b.calls.any { it.owner == "androidx/compose/animation/ContentTransform" && it.name == "<init>" } &&
-                b.calls.any { it.owner == "androidx/compose/animation/EnterExitTransitionKt" && it.name.startsWith("fadeOut") } &&
-                b.calls.any { it.owner == "androidx/compose/animation/EnterExitTransitionKt" &&
-                    it.name == (if (incomingSlide) "slideIn" else "slideOut") } &&
-                (incomingSlide || b.calls.any { it.owner == "androidx/compose/animation/EnterExitTransitionKt" && it.name.startsWith("fadeIn") })
-        }, "desktop ${if (incomingSlide) "forward" else "back"} transform $parameters").method
-        val scope = listOf("androidx.compose.animation.AnimatedContentTransitionScope")
-        val transitions = listOf(transform(scope, true), transform(scope, false), transform(scope + "int", false))
-        check(transforms.map { it.method }.toSet() == transitions.toSet()) { "Desktop transition structure changed" }
-
-        // A missing optional caption must leave the configuration entry usable.
+        // A change to a visual effect must not block a verified page and navigator.
         val warnings = mutableListOf<String>()
         fun <T> optional(role: String, discover: () -> T): T? = try { discover() } catch (failure: IllegalStateException) {
             warnings += "$role: ${failure.message}"; null
         }
+        val transitions = optional("page transitions") { desktopTransitions(index, root.method.owner) }
         val caption = optional("titlebar") { caption(index) }
         val theme = caption?.let { optional("theme") { theme(index, it.control.owner) } }
         val sidebar = optional("sidebar") { sidebar(index) }
@@ -103,8 +88,63 @@ object HostUiDiscovery {
             queueWarning = failure.message ?: failure.javaClass.simpleName
             null
         }
-        return HostUiTargets(page, layer, navigation, transitions, caption, theme, warnings, sidebar,
-            queue, queueWarning)
+        return HostUiTargets(page, layer, navigation, transitions?.callbacks.orEmpty(), caption, theme, warnings, sidebar,
+            queue, queueWarning, entryContent(index, root.method.owner), forwardFadeIn = transitions?.forwardFadeIn ?: true)
+    }
+
+    // Only SPW's own state-preserving entry decorator, never a global NavEntry replacement.
+    private fun entryContent(index: HostBytecodeIndex, navigationOwner: String): HostUiSite? {
+        val target = HostMethod("androidx/navigation3/runtime/NavEntry", "Content", COMPOSE)
+        val constructors = index.methods.asSequence().filter { it.method.owner == navigationOwner }
+            .flatMap { it.calls }.filter { it.name == "<init>" }.map { it.owner }.toSet()
+        val candidates = index.methods.filter { it.method.owner in constructors }
+        val caller = candidates.singleOrNull { target in it.calls }?.method?.owner ?: return null
+        if (candidates.sumOf { body -> body.calls.count { it == target } } != 1) return null
+        val wrapsState = candidates.any { body ->
+            body.method.owner == caller && body.calls.any {
+                it.owner == "androidx/compose/runtime/saveable/SaveableStateHolder" && it.name == "SaveableStateProvider"
+            }
+        }
+        return if (wrapsState) HostUiSite(target, caller) else null
+    }
+
+    private data class DesktopTransitions(val callbacks: List<HostMethod>, val forwardFadeIn: Boolean)
+
+    private fun desktopTransitions(index: HostBytecodeIndex, owner: String): DesktopTransitions {
+        val transformType = "Landroidx/compose/animation/ContentTransform;"
+        val factories = index.methods.filter {
+            it.method.owner == owner && it.isStatic && it.method.returnType == transformType
+        }
+        val scope = listOf("androidx.compose.animation.AnimatedContentTransitionScope")
+
+        // SPW 1.21 delegates the forward motion to a shared no-argument factory.
+        // Inspect that body, but only ever hook its navigation callback.
+        fun implementation(callback: HostMethodBody): HostMethodBody {
+            val delegate = callback.calls.filterNot { it.owner == "kotlin/jvm/internal/Intrinsics" }
+                .singleOrNull() ?: return callback
+            if (delegate.owner != owner || delegate.descriptor != "()$transformType") return callback
+            return index.body(delegate)?.takeIf { it.isStatic } ?: callback
+        }
+
+        fun matches(body: HostMethodBody, slide: String): Boolean {
+            val effects = body.calls.filter { it.owner == "androidx/compose/animation/EnterExitTransitionKt" }
+            return body.calls.any { it.owner == "androidx/compose/animation/core/AnimationSpecKt" && it.name.startsWith("spring") } &&
+                body.calls.any { it.owner == "androidx/compose/animation/ContentTransform" && it.name == "<init>" } &&
+                effects.any { it.name == slide } && effects.any { it.name.startsWith("fadeOut") } &&
+                (slide == "slideIn" || effects.any { it.name.startsWith("fadeIn") })
+        }
+
+        fun callback(parameters: List<String>, slide: String): HostMethodBody = unique(factories.filter {
+            it.method.parameters == parameters && matches(implementation(it), slide)
+        }, "desktop $slide $parameters")
+
+        val forward = callback(scope, "slideIn")
+        val targets = listOf(forward.method, callback(scope, "slideOut").method, callback(scope + "int", "slideOut").method)
+        check(targets.distinct().size == 3) { "Ambiguous desktop transition callbacks" }
+        val forwardFadeIn = implementation(forward).calls.any {
+            it.owner == "androidx/compose/animation/EnterExitTransitionKt" && it.name.startsWith("fadeIn")
+        }
+        return DesktopTransitions(targets, forwardFadeIn)
     }
 
     /** Follow the public queue action into the coroutine and require one static success call. */

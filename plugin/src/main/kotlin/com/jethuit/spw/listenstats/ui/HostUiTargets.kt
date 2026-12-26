@@ -19,4 +19,6 @@ data class HostUiTargets(val page: HostUiSite, val layer: HostUiSite,
     val caption: HostCaptionTargets?, val theme: HostThemeTargets?, val warnings: List<String>,
     val sidebar: HostSidebarTargets? = null,
     val queueNotification: QueueNotificationTarget? = null,
-    val queueNotificationWarning: String? = null)
+    val queueNotificationWarning: String? = null,
+    val entryContent: HostUiSite? = null,
+    val forwardFadeIn: Boolean = true)
