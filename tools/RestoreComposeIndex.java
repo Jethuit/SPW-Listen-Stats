@@ -13,6 +13,10 @@ public final class RestoreComposeIndex {
         Map<String, PackageParts> packages = new TreeMap<>();
         int[] count = {0};
         Set<String> foundationParts = Set.of(
+            "androidx/compose/foundation/layout/FlowLayoutKt.class",
+            "androidx/compose/foundation/selection/ToggleableKt.class",
+            "androidx/compose/foundation/BackgroundKt.class",
+            "androidx/compose/foundation/shape/RoundedCornerShapeKt.class",
             "androidx/compose/foundation/ClickableKt.class",
             "androidx/compose/foundation/FocusableKt.class",
             "androidx/compose/foundation/gestures/TapGestureDetectorKt.class",

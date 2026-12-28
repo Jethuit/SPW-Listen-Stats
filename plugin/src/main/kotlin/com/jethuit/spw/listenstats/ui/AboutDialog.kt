@@ -1,24 +1,29 @@
-@file:OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class, com.moriafly.salt.ui.UnstableSaltUiApi::class)
+@file:OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class, androidx.compose.ui.ExperimentalComposeUiApi::class, com.moriafly.salt.ui.UnstableSaltUiApi::class)
 
 package com.jethuit.spw.listenstats.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -37,19 +42,25 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.jethuit.spw.listenstats.PluginLog
 import com.jethuit.spw.listenstats.PluginState
 import com.jethuit.spw.listenstats.Prefs
+import com.jethuit.spw.listenstats.updates.ReleasesUrl
 import com.jethuit.spw.listenstats.updates.Updates
 import com.moriafly.salt.ui.BasicButton
 import com.moriafly.salt.ui.ButtonColors
 import com.moriafly.salt.ui.ControlSize
-import com.moriafly.salt.ui.ItemSwitcher
+import com.moriafly.salt.ui.SaltDynamicColors
+import com.moriafly.salt.ui.SaltTheme
+import com.moriafly.salt.ui.Switcher
 import com.moriafly.salt.ui.rememberScrollState
 import com.moriafly.salt.ui.verticalScroll
 import java.awt.Desktop
@@ -93,7 +104,16 @@ fun AboutButton(onClick: () -> Unit) {
 
 @Composable
 fun AboutDialog(onClose: () -> Unit) {
-    val colors = LocalStatsColors.current
+    val theme = LocalStatsColors.current
+    val colors = if (theme.isDark) theme.copy(
+        background = Color(0xFF303030),
+        controlBackground = Color(0xFF3C3C3C),
+        line = Color(0xFF505050),
+        muted = Color(0xFFB0B4B7),
+        accent = Color(0xFF4CC2FF)
+    ) else theme
+    val body = AppType.body.copy(fontSize = 14.sp, color = colors.text)
+    val secondary = AppType.bodySmall.copy(lineHeight = 17.sp, color = colors.muted)
     val scope = rememberCoroutineScope()
     val closeFocus = remember { FocusRequester() }
     var storeEdition by remember { mutableStateOf<Boolean?>(null) }
@@ -124,6 +144,22 @@ fun AboutDialog(onClose: () -> Unit) {
         if (storeEdition == null) error = "设置读取失败，请关闭后重试。"
     }
 
+    fun savePreference(requested: Boolean) {
+        if (storeEdition == null || saving) return
+        saving = true
+        error = null
+        scope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                Prefs.setMicrosoftStoreEdition(requested)
+            }
+            if (saved) {
+                storeEdition = requested
+                updates.preferenceChanged(requested)
+            } else error = "设置保存失败，请重试。"
+            saving = false
+        }
+    }
+
     Dialog(
         onDismissRequest = onClose,
         properties = DialogProperties(
@@ -132,11 +168,12 @@ fun AboutDialog(onClose: () -> Unit) {
             usePlatformDefaultWidth = false
         )
     ) {
-        CompositionLocalProvider(LocalStatsGlassSource provides null) {
+        CompositionLocalProvider(LocalStatsGlassSource provides null, LocalStatsColors provides colors) {
             Surface(
                 modifier = Modifier
                     .padding(16.dp)
-                    .widthIn(max = 480.dp)
+                    .widthIn(max = 520.dp)
+                    .heightIn(max = 656.dp)
                     .fillMaxWidth()
                     .onPreviewKeyEvent { event ->
                         if (event.type == KeyEventType.KeyDown && event.key == Key.Escape) {
@@ -146,114 +183,148 @@ fun AboutDialog(onClose: () -> Unit) {
                     .focusProperties { canFocus = false; onExit = { cancelFocusChange() } }
                     .focusTarget(),
                 color = colors.background,
-                shape = AppShape(14.dp),
-                border = BorderStroke(1.dp, SolidColor(colors.line)),
-                shadowElevation = 16.dp
+                shape = AppShape(10.dp),
+                border = BorderStroke(1.dp, SolidColor(colors.line))
             ) {
-                Column(Modifier.verticalScroll(rememberScrollState()).padding(20.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        StatsText("关于听歌统计", Modifier.weight(1f),
-                            style = AppType.sectionTitle.copy(color = colors.text))
-                        StatsText("v${PluginState.pluginVersion.removePrefix("v")}",
-                            style = AppType.body.copy(color = colors.muted))
+                Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 34.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        StatsText("关于听歌统计", Modifier.weight(1f), style = body.copy(
+                            fontSize = 20.sp, lineHeight = 29.sp, fontWeight = FontWeight.Bold
+                        ))
+                        StatsText("v${PluginState.pluginVersion.removePrefix("v")}", style = secondary)
                     }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(16.dp),
-                            verticalAlignment = Alignment.CenterVertically) {
+                    Column(
+                        Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FlowRow(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(Modifier.padding(end = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                StatsText("作者", style = body.copy(color = colors.muted))
+                                StatsText("Jethuit", style = body)
+                            }
+                            StatsText("QQ交流群：1051086957", style = body)
+                        }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
                             ProjectLinks.forEach { (label, url) ->
-                                BasicButton(onClick = { openLink(url) }, enabled = !openingLink,
-                                    size = ControlSize.Small,
-                                    colors = ButtonColors(Color.Transparent, colors.accent,
-                                        Color.Transparent, colors.muted),
-                                    contentPadding = PaddingValues(horizontal = 8.dp)) {
-                                    StatsText(label, style = AppType.bodySmall.copy(
-                                        color = if (openingLink) colors.muted else colors.accent))
-                                }
+                                AboutAction(label, enabled = !openingLink, link = true) { openLink(url) }
                             }
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            StatsText("作者", style = AppType.bodySmall.copy(color = colors.muted))
-                            StatsText("Jethuit", style = AppType.bodySmall.copy(color = colors.text))
-                        }
-                    }
-                    Surface(modifier = Modifier.fillMaxWidth(), color = colors.controlBackground,
-                        shape = AppShape(8.dp), border = BorderStroke(1.dp, SolidColor(colors.line))) {
-                        ItemSwitcher(
-                            state = storeEdition == true,
-                            enabled = storeEdition != null && !saving,
-                            text = "自动检查更新",
-                            sub = "每天检查一次，检查失败时不打扰；Steam创意工坊渠道无需开启",
-                            onChange = { requested ->
-                                if (storeEdition != null && !saving) {
-                                    saving = true
-                                    error = null
-                                    scope.launch {
-                                        val saved = withContext(Dispatchers.IO) {
-                                            Prefs.setMicrosoftStoreEdition(requested)
-                                        }
-                                        if (saved) {
-                                            storeEdition = requested
-                                            updates.preferenceChanged(requested)
-                                        } else error = "设置保存失败，请重试。"
-                                        saving = false
-                                    }
-                                }
+                        Box(Modifier.fillMaxWidth().padding(vertical = 12.dp).height(1.dp).background(colors.line))
+                        val enabled = storeEdition != null && !saving
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = 34.dp)
+                                .toggleable(
+                                    value = storeEdition == true,
+                                    interactionSource = null,
+                                    indication = null,
+                                    enabled = enabled,
+                                    role = Role.Switch,
+                                    onValueChange = ::savePreference
+                                ),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                StatsText("自动检查更新", style = body)
+                                StatsText("每天检查一次，检查失败时不打扰", style = secondary)
                             }
-                        )
-                    }
-                    val time = remember(update.checkedAt) {
-                        if (update.checkedAt > 0) DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
-                            .withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(update.checkedAt))
-                        else "尚无记录"
-                    }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        StatsText("上次成功检查: $time", Modifier.weight(1f),
-                            style = AppType.bodySmall.copy(color = colors.muted))
-                        StatsText(when {
-                            update.checking -> "正在检查…"
-                            update.error -> "检查失败"
-                            update.hasUpdate -> "有可用更新"
-                            update.checkedAt > 0 -> "已是最新版本"
-                            else -> "尚未检查"
-                        }, style = AppType.bodySmall.copy(color = when {
-                            update.checking -> colors.muted
-                            update.error -> colors.danger
-                            update.hasUpdate -> colors.accent
-                            else -> colors.muted
-                        }))
-                    }
-                    if (update.error && !update.checking) {
-                        StatsText(update.message, style = AppType.tiny.copy(color = colors.danger))
-                    }
-                    error?.let { StatsText(it, style = AppType.tiny.copy(color = colors.danger)) }
-                    Row(Modifier.fillMaxWidth().padding(top = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        BasicButton(onClick = updates::checkManually, enabled = !update.checking,
-                            size = ControlSize.Regular,
-                            colors = ButtonColors(colors.controlBackground, colors.text,
-                                colors.controlBackground, colors.muted)) {
-                            StatsText("检查更新", style = AppType.action.copy(color = colors.text))
+                            val palette = SaltTheme.colors.copy(highlight = colors.accent)
+                            SaltTheme(configs = SaltTheme.configs, dynamicColors = SaltDynamicColors(palette, palette)) {
+                                Switcher(state = storeEdition == true)
+                            }
                         }
-                        BasicButton(onClick = { openLink(update.releaseUrl) },
-                            enabled = !openingLink, size = ControlSize.Regular,
-                            colors = ButtonColors(colors.controlBackground, colors.text,
-                                colors.controlBackground, colors.muted)) {
-                            StatsText("查看发布页", style = AppType.action.copy(color = colors.text))
+                        val time = remember(update.checkedAt) {
+                            if (update.checkedAt > 0) DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+                                .withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(update.checkedAt))
+                            else "尚无记录"
                         }
-                        Spacer(Modifier.weight(1f))
-                        BasicButton(onClick = onClose, modifier = Modifier.focusRequester(closeFocus),
-                            size = ControlSize.Regular,
-                            colors = ButtonColors(colors.accent, Color.White, colors.accent, colors.muted)) {
-                            StatsText("关闭", style = AppType.action.copy(color = Color.White))
+                        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            StatsText("上次成功检查：$time", Modifier.padding(end = 12.dp),
+                                style = body.copy(color = colors.muted))
+                            StatsText(when {
+                                update.checking -> "正在检查…"
+                                update.error -> "检查失败"
+                                update.hasUpdate -> update.releaseVersion?.let { "有可用更新 v$it" } ?: "有可用更新"
+                                update.checkedAt > 0 -> "已是最新版本"
+                                else -> "尚未检查"
+                            }, style = body.copy(color = when {
+                                update.checking -> colors.muted
+                                update.error -> colors.danger
+                                update.hasUpdate -> colors.accent
+                                else -> colors.text
+                            }))
                         }
+                        if (update.error && !update.checking) {
+                            StatsText(update.message, style = secondary.copy(color = colors.danger))
+                        }
+                        error?.let { StatsText(it, style = secondary.copy(color = colors.danger)) }
+                    }
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(colors.line))
+                    FlowRow(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FlowRow(
+                            Modifier.padding(end = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            AboutAction("检查更新", enabled = !update.checking, onClick = updates::checkManually)
+                            AboutAction("前往下载", enabled = !openingLink) {
+                                openLink(if (update.hasUpdate) update.releaseUrl else "$ReleasesUrl/latest")
+                            }
+                        }
+                        AboutAction("关闭", Modifier.focusRequester(closeFocus), primary = true, onClick = onClose)
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun AboutAction(
+    label: String,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    link: Boolean = false,
+    primary: Boolean = false,
+    onClick: () -> Unit
+) {
+    val colors = LocalStatsColors.current
+    val background = when {
+        link -> Color.Transparent
+        primary -> colors.accent
+        else -> colors.controlBackground
+    }
+    val text = when {
+        !enabled -> colors.muted
+        link -> colors.accent
+        primary -> Color.White
+        else -> colors.text
+    }
+    BasicButton(
+        onClick = onClick,
+        modifier = modifier.heightIn(min = 34.dp),
+        enabled = enabled,
+        size = ControlSize.Small,
+        shape = CircleShape,
+        colors = ButtonColors(background, text, background, colors.muted),
+        contentPadding = PaddingValues(horizontal = if (link) 8.dp else 16.dp, vertical = 6.dp)
+    ) {
+        StatsText(label, style = AppType.action.copy(color = text, fontWeight = FontWeight.Medium))
     }
 }

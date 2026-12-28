@@ -22,6 +22,8 @@ import com.xuncorp.spw.workshop.api.UnstableSpwWorkshopApi
 import com.xuncorp.spw.workshop.api.WorkshopApi
 import com.jethuit.spw.listenstats.ui.StatsNavigationHooks
 import com.jethuit.spw.listenstats.ui.HostCapabilitySnapshot
+import java.awt.Desktop
+import java.net.URI
 
 class MainPlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
     private var session: PluginSession? = null
@@ -59,6 +61,21 @@ class MainPlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
                 val warning = PluginState.uiCompatibilityWarning
                 if (warning == null) StatsNavigationHooks.openStats()
                 else WorkshopApi.ui.toast(warning, WorkshopApi.Ui.ToastType.Warning)
+            }
+        }
+
+        @JvmStatic
+        fun openQQGroup() {
+            val session = PluginSession.current ?: return
+            session.scope.launch(Dispatchers.IO) {
+                try {
+                    Desktop.getDesktop().browse(URI("https://qm.qq.com/q/mrvvlUR1lK"))
+                } catch (failure: Exception) {
+                    PluginLog.error("打开 QQ 交流群失败", failure)
+                    withContext(Dispatchers.Main) {
+                        WorkshopApi.ui.toast("无法打开邀请链接，请在 QQ 搜索群号 1051086957", WorkshopApi.Ui.ToastType.Warning)
+                    }
+                }
             }
         }
 

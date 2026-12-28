@@ -24,6 +24,12 @@
           "title": "页面刷新间隔（秒）",
           "summary": "请输入2～60的整数，默认5秒；无效输入按5秒计算。只影响页面更新频率，听歌记录持续进行。重新打开统计页或按原间隔完成下一次刷新后生效。",
           "default_value": "5"
+        },
+        {
+          "type": "button",
+          "title": "QQ交流群",
+          "arrow_type": "link",
+          "on_click": "com.jethuit.spw.listenstats.MainPlugin.openQQGroup"
         }
       ]
     },
