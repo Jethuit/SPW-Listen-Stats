@@ -1,70 +1,65 @@
 # 听歌统计
 
-Salt Player for Windows 的本地听歌统计插件：看你听了多久，也看最常听的歌、歌手和专辑。数据只存在本机。
+在 Salt Player for Windows（SPW）里查看听歌时长、连续听歌天数，以及最常听的歌曲、艺术家和专辑。听歌记录保存在本机。
 
-完整说明见[插件详细说明](docs/PLUGIN_GUIDE.md)。
+**[下载最新版](https://github.com/Jethuit/SPW-Listen-Stats/releases/latest)** · [加入 QQ 交流群（1051086957）](https://qm.qq.com/q/mrvvlUR1lK) · [使用说明](docs/PLUGIN_GUIDE.md) · [反馈问题](https://github.com/Jethuit/SPW-Listen-Stats/issues)
 
-## 功能
-
-- **总览**：累计时长、听歌天数、最长连续和当前连续天数。
-- **热力图**：按天或按周，可选年份或最近一年，颜色阈值根据近 12 个月数据自动计算。
-- **时长分布**：按小时、日期或每 7 天汇总，支持柱状、折线、平滑曲线；默认“今天 + 柱状图”，之后记住你的选择。
-- **歌曲明细**：听满单曲 50% 计一次有效播放；可按歌名或歌手搜索，每页数量可自定义（默认 25）。
-- **排行**：歌曲、歌手、专辑，按播放次数或收听时长排序。合作歌曲分别计入每位歌手。
-- **外观**：跟随 SPW 深浅主题，适配椒盐经典、亚克力、云母和云母 Alt；页面动画可在模组配置中关闭。
-- **备份**：支持导入、导出和合并去重，入口在右上角“…”菜单。时长显示四舍五入到分钟。
-
-## 截图
-
-以下为历史截图，仅供参考。
-
-![深色材质下的听歌概览、时长分布与歌曲明细](https://raw.githubusercontent.com/Jethuit/SPW-Listen-Stats/main/docs/screenshots/v0.3.1/overview-dark-details.png)
-
-![深色材质下的歌曲播放次数排行](https://raw.githubusercontent.com/Jethuit/SPW-Listen-Stats/main/docs/screenshots/v0.3.1/ranking-dark.png)
-
-![浅色主题下的时长分布与歌曲明细](https://raw.githubusercontent.com/Jethuit/SPW-Listen-Stats/main/docs/screenshots/v0.3.1/distribution-light-details.png)
-
-![浅色主题下的听歌热力图与时长分布](https://raw.githubusercontent.com/Jethuit/SPW-Listen-Stats/main/docs/screenshots/v0.3.1/heatmap-light.png)
+![听歌概览中的累计听歌时长、连续听歌天数和全年热力图](docs/screenshots/v1.2.1/overview.png)
 
 ## 安装与打开
 
-1. 从 [GitHub Releases](https://github.com/Jethuit/SPW-Listen-Stats/releases) 下载 `.spmod` 安装包。
-2. 在 SPW 创意工坊／模组管理中选择本地导入，按提示授权并启用。
-3. 点击窗口顶部、彩色快捷按钮左侧的听歌统计图标，或在模组配置中点“打开听歌统计”。
+1. 在[最新发布页](https://github.com/Jethuit/SPW-Listen-Stats/releases/latest)的 **Assets** 中下载以 `.spmod` 结尾的安装包。
+2. 打开 SPW 的「创意工坊 → 模组管理」，选择本地导入，按提示授权并启用「听歌统计」。
+3. 点击窗口顶部的统计图标，或在模组配置中选择「打开听歌统计」。
 
-无需额外运行环境。
+想像截图一样从左侧栏打开？在模组配置的「常规」中开启「在左侧栏显示统计入口」，入口就会从顶部移到左侧栏的「设置」下方。
+
+## 听歌概览
+
+**哪几天听得最多？** 热力图可以按天或按周查看，也可以切换年份。点击某一天，再看下方的「时长分布」，就能知道当天哪些时段听得最多。
+
+**那段时间听了哪些歌？** 点击柱子或曲线上的时间点，展开该时段的歌曲明细。再次点击同一时段即可收起。下方的「听歌小结」还会列出听得最多的一天、每日平均收听时长和最常听歌的时段。
+
+![时长分布和听歌小结，鼠标悬停在 15 时至 16 时的柱子上，显示该小时听了 58 分钟](docs/screenshots/v1.2.1/distribution.png)
+
+## 听歌排行
+
+在歌曲、艺术家和专辑之间切换，按**播放次数**或**收听时长**查看排行。想找某首歌，可以用右上角的搜索按钮。
+
+在歌曲榜里，双击歌曲即可播放。要让它接着当前歌曲播放，把鼠标移到歌曲上，点击右侧的 **⊕**（下一首播放）。
+
+![歌曲播放次数排行，鼠标悬停的歌曲右侧显示下一首播放按钮](docs/screenshots/v1.2.1/ranking.png)
 
 ## 常见问题
 
-### 如何恢复重置前的听歌统计？
+### 为什么听了歌，播放次数却没增加？
 
-从 v0.5.3 起，“重置统计数据”会把确认时刻设为新的统计起点。要重新显示本机仍保留的全部历史，可以按以下步骤取消这个起点：
+同一次播放中，实际听满歌曲总时长的 **50%** 才计一次。比如一首 4 分钟的歌，听了 1 分钟就切歌，这 1 分钟会计入收听时长，播放次数不增加。暂停和拖动跳过的时间不计入收听时长。
 
-1. 按 `Win + R`，输入 `%APPDATA%\Salt Player for Windows\workshop\data\com.jethuit.spw.listenstats` 并回车。如果找不到该目录，在插件配置中点击“写入诊断日志”，打开提示中的日志，按 `dataDirectory` 找到实际目录。
-2. 完全退出 SPW，将该目录中的 `statistics-start.txt` 重命名为 `statistics-start.txt.bak`。
-3. 重新打开 SPW 并进入“听歌统计”。重置前后仍保留的记录会一起计入概览和排行。
+### 安装前的记录也能看到吗？
 
-**更新失败？** 先在 SPW 中删除插件，再导入新的安装包。
+可以看到 SPW 仍保留且允许插件读取的本地历史。早期记录可能缺少准确的播放时间，因此按小时查看时可能有偏差。启用插件后，新记录会与已有历史和导入的备份合并。
 
-**诊断日志在哪？** 在插件配置中开启写入诊断日志，然后查看数据目录里的 `status.log`。其中可能含本机路径，分享前请打码。
+### 怎么备份或迁移到另一台电脑？
 
-> `%APPDATA%\Salt Player for Windows\workshop\data\com.jethuit.spw.listenstats`
+在统计页右上角点击「… → 导入 / 导出」，导出备份，再到另一台电脑上从同一入口导入。插件会合并记录并去重。换设备或重建曲库后，部分歌曲可能无法匹配。
 
-或
+备份可能包含听歌时间、歌曲信息和本机文件路径，分享前请检查内容。
 
-> `C:\Users\用户名\AppData\Roaming\Salt Player for Windows\workshop\data\com.jethuit.spw.listenstats`
+### 重置后怎么恢复以前的统计？
 
-其他问题请到 [Issues](https://github.com/Jethuit/SPW-Listen-Stats/issues) 反馈。
+在模组配置中选择「统计数据 → 恢复全部统计」，确认后重新打开统计页即可。重置只改变统计起点，恢复后会重新计入本机仍保留的记录。
 
-## 注意事项
+### 怎么更新插件？
 
-- 数据合并自播放器本地历史、插件启用后的记录和你导入的备份，不会上传到任何服务器。
-- 兼容性取决于 SPW 版本、页面结构和权限；宿主更新后可能需要适配。
-- 启用前的历史受播放器保留范围限制，小时分布可能有偏差。
-- 换设备或重建曲库后，歌曲记录可能对不上；导入旧版汇总备份可能少计。
-- 封面取自音频内嵌图片，读不到时显示默认图。
-- 背景材质不可用时，会改用纯色背景。
+点击统计页右上角的「ⓘ」查看当前版本、检查更新或前往下载。通过 Steam 创意工坊安装的用户无需开启插件的自动检查更新。
+
+如果导入新版本失败，先导出统计备份，再按[卸载、重装和更新说明](docs/PLUGIN_GUIDE.md#卸载重装和更新)操作。
+
+### 如何反馈问题？
+
+请在 [GitHub Issues](https://github.com/Jethuit/SPW-Listen-Stats/issues) 附上 SPW 版本、插件版本和复现步骤。需要日志时，在模组配置的「更新与诊断」中点击「写入诊断日志」，按提示找到 `status.log`，分享前请遮盖用户名和本机路径。
 
 ## 许可证
 
-原创代码与文档采用 [MIT License](LICENSE)。第三方组件（SaltUI、sqlite-jdbc、Material Symbols）的声明见[第三方组件](docs/THIRD-PARTY.md)。
+原创代码与文档采用 [MIT 许可证](LICENSE)。Salt UI、sqlite-jdbc 和 Material Symbols 的许可信息见[第三方组件声明](docs/THIRD-PARTY.md)。
