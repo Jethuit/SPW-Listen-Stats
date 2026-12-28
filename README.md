@@ -1,65 +1,76 @@
-# 听歌统计
+<h1 align="center">听歌统计</h1>
 
-在 Salt Player for Windows（SPW）里查看听歌时长、连续听歌天数，以及最常听的歌曲、艺术家和专辑。听歌记录保存在本机。
+<p align="center">在 Salt Player for Windows 里，看看你听了多久，最常听谁。</p>
 
-**[下载最新版](https://github.com/Jethuit/SPW-Listen-Stats/releases/latest)** · [加入 QQ 交流群（1051086957）](https://qm.qq.com/q/mrvvlUR1lK) · [使用说明](docs/PLUGIN_GUIDE.md) · [反馈问题](https://github.com/Jethuit/SPW-Listen-Stats/issues)
+<p align="center">
+  [<a href="https://github.com/Jethuit/SPW-Listen-Stats/releases/latest">前往下载</a>]
+  [<a href="https://qm.qq.com/q/mrvvlUR1lK">QQ 交流群</a>]
+  [<a href="https://github.com/Jethuit/SPW-Listen-Stats/blob/main/docs/PLUGIN_GUIDE.md">使用说明</a>]
+  [<a href="https://github.com/Jethuit/SPW-Listen-Stats/issues">问题反馈</a>]
+</p>
 
-![听歌概览中的累计听歌时长、连续听歌天数和全年热力图](docs/screenshots/v1.2.1/overview.png)
+<p align="center">
+  <a href="https://github.com/Jethuit/SPW-Listen-Stats/releases/latest"><img src="docs/badges/release.svg" alt="版本 v1.2.1"></a>
+  <a href="LICENSE"><img src="docs/badges/license.svg" alt="许可 MIT"></a>
+  <a href="https://qm.qq.com/q/mrvvlUR1lK"><img src="docs/badges/group.svg" alt="QQ 群 1051086957"></a>
+</p>
 
-## 安装与打开
+<p align="center">
+  <a href="docs/screenshots/v1.2.1/overview.png"><img src="docs/screenshots/v1.2.1/overview.png" width="49%" alt="听歌概览与全年热力图"></a>
+  <a href="docs/screenshots/v1.2.1/distribution.png"><img src="docs/screenshots/v1.2.1/distribution.png" width="49%" alt="时长分布"></a>
+  <br>
+  <strong>听歌概览与时长分布</strong>　点选时段，查看当时听过的歌。
+</p>
 
-1. 在[最新发布页](https://github.com/Jethuit/SPW-Listen-Stats/releases/latest)的 **Assets** 中下载以 `.spmod` 结尾的安装包。
-2. 打开 SPW 的「创意工坊 → 模组管理」，选择本地导入，按提示授权并启用「听歌统计」。
-3. 点击窗口顶部的统计图标，或在模组配置中选择「打开听歌统计」。
+<p align="center">
+  <a href="docs/screenshots/v1.2.1/ranking.png"><img src="docs/screenshots/v1.2.1/ranking.png" width="49%" alt="歌曲播放次数排行"></a>
+  <a href="docs/screenshots/v1.2.1/ranking-duration.png"><img src="docs/screenshots/v1.2.1/ranking-duration.png" width="49%" alt="歌曲收听时长排行"></a>
+  <br>
+  <strong>听歌排行</strong>　按播放次数或收听时长，查看歌曲、艺术家和专辑。
+</p>
 
-想像截图一样从左侧栏打开？在模组配置的「常规」中开启「在左侧栏显示统计入口」，入口就会从顶部移到左侧栏的「设置」下方。
+## 开始使用
 
-## 听歌概览
+1. 从[最新发布页](https://github.com/Jethuit/SPW-Listen-Stats/releases/latest)下载 `.spmod` 安装包。
+2. 在 SPW 的「创意工坊 → 模组管理」中本地导入，按提示授权并启用。
+3. 点击顶部统计图标，或在模组配置中选择「打开听歌统计」。
 
-**哪几天听得最多？** 热力图可以按天或按周查看，也可以切换年份。点击某一天，再看下方的「时长分布」，就能知道当天哪些时段听得最多。
-
-**那段时间听了哪些歌？** 点击柱子或曲线上的时间点，展开该时段的歌曲明细。再次点击同一时段即可收起。下方的「听歌小结」还会列出听得最多的一天、每日平均收听时长和最常听歌的时段。
-
-![时长分布和听歌小结，鼠标悬停在 15 时至 16 时的柱子上，显示该小时听了 58 分钟](docs/screenshots/v1.2.1/distribution.png)
-
-## 听歌排行
-
-在歌曲、艺术家和专辑之间切换，按**播放次数**或**收听时长**查看排行。想找某首歌，可以用右上角的搜索按钮。
-
-在歌曲榜里，双击歌曲即可播放。要让它接着当前歌曲播放，把鼠标移到歌曲上，点击右侧的 **⊕**（下一首播放）。
-
-![歌曲播放次数排行，鼠标悬停的歌曲右侧显示下一首播放按钮](docs/screenshots/v1.2.1/ranking.png)
+喜欢从侧栏打开？在「常规」中开启「在左侧栏显示统计入口」即可。
 
 ## 常见问题
 
-### 为什么听了歌，播放次数却没增加？
+<details>
+<summary>安装之前的听歌记录能看到吗？</summary>
 
-同一次播放中，实际听满歌曲总时长的 **50%** 才计一次。比如一首 4 分钟的歌，听了 1 分钟就切歌，这 1 分钟会计入收听时长，播放次数不增加。暂停和拖动跳过的时间不计入收听时长。
+可以读取 SPW 仍保留的本地历史。部分旧记录缺少准确的播放时间，按小时查看时可能有偏差。
 
-### 安装前的记录也能看到吗？
+</details>
 
-可以看到 SPW 仍保留且允许插件读取的本地历史。早期记录可能缺少准确的播放时间，因此按小时查看时可能有偏差。启用插件后，新记录会与已有历史和导入的备份合并。
+<details>
+<summary>听了多久才算播放一次？</summary>
 
-### 怎么备份或迁移到另一台电脑？
+同一次播放实际听满一首歌的 50% 才记一次。没听满也会累计收听时长，暂停和拖动跳过的部分不计入。
 
-在统计页右上角点击「… → 导入 / 导出」，导出备份，再到另一台电脑上从同一入口导入。插件会合并记录并去重。换设备或重建曲库后，部分歌曲可能无法匹配。
+</details>
 
-备份可能包含听歌时间、歌曲信息和本机文件路径，分享前请检查内容。
+<details>
+<summary>怎么备份、换机或恢复重置前的统计？</summary>
 
-### 重置后怎么恢复以前的统计？
+在统计页右上角选择「… → 导入 / 导出」。换机后从同一入口导入备份，插件会合并记录并去重。备份可能包含听歌记录和文件路径，分享前请检查内容。
 
-在模组配置中选择「统计数据 → 恢复全部统计」，确认后重新打开统计页即可。重置只改变统计起点，恢复后会重新计入本机仍保留的记录。
+如果只是重置了统计，在模组配置的「统计数据」中选择「恢复全部统计」，重新打开统计页即可查看仍保留的记录。
 
-### 怎么更新插件？
+</details>
 
-点击统计页右上角的「ⓘ」查看当前版本、检查更新或前往下载。通过 Steam 创意工坊安装的用户无需开启插件的自动检查更新。
+<details>
+<summary>如何更新或反馈问题？</summary>
 
-如果导入新版本失败，先导出统计备份，再按[卸载、重装和更新说明](docs/PLUGIN_GUIDE.md#卸载重装和更新)操作。
+在统计页右上角点击「ⓘ」检查更新。Steam 创意工坊用户无需开启插件的自动检查更新。
 
-### 如何反馈问题？
+欢迎[加入 QQ 交流群（1051086957）](https://qm.qq.com/q/mrvvlUR1lK)。提交 [Issue](https://github.com/Jethuit/SPW-Listen-Stats/issues) 时请附上 SPW 版本、插件版本和复现步骤。分享诊断日志前请遮盖用户名和本机路径。
 
-请在 [GitHub Issues](https://github.com/Jethuit/SPW-Listen-Stats/issues) 附上 SPW 版本、插件版本和复现步骤。需要日志时，在模组配置的「更新与诊断」中点击「写入诊断日志」，按提示找到 `status.log`，分享前请遮盖用户名和本机路径。
+</details>
 
-## 许可证
+---
 
-原创代码与文档采用 [MIT 许可证](LICENSE)。Salt UI、sqlite-jdbc 和 Material Symbols 的许可信息见[第三方组件声明](docs/THIRD-PARTY.md)。
+[MIT 许可证](LICENSE) · [第三方组件声明](docs/THIRD-PARTY.md)
